@@ -2,7 +2,8 @@ import os
 from datetime import datetime, timezone
 from sqlalchemy import create_engine, Column, Integer, String, Text, JSON, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker
-from .scoring import next_action, score_breakdown
+from .scoring import next_action, score_breakdown, score_gap
+from .followup import check_draft_safety
 
 engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///closeline.db"), connect_args={"check_same_thread": False})
 Session = sessionmaker(engine, expire_on_commit=False)
@@ -32,6 +33,7 @@ class Lead(Base):
     second_email_subject, second_email_body = Column(Text), Column(Text)
     second_draft_source = Column(String)
     second_sent_at = Column(DateTime(timezone=True))
+    activities = Column(JSON)
 
     def dict(self):
         d = {c.name: getattr(self, c.name) for c in self.__table__.columns}
@@ -53,4 +55,21 @@ class Lead(Base):
         d["fit_reasons"] = b["fit_reasons"]
         d["intent_reasons"] = b["intent_reasons"]
         d["next_action"] = next_action(self.tier)
+        d["score_gap"] = score_gap(d)
+        d["draft_flags"] = check_draft_safety(self.generated_email_subject, self.generated_email_body) if self.generated_email_body else []
+        d["second_draft_flags"] = check_draft_safety(self.second_email_subject, self.second_email_body) if self.second_email_body else []
+        timeline = list(self.activities or [])
+        if not timeline:
+            created_iso = d["created_at"]
+            timeline = [
+                {"event": "Captured", "detail": f"Lead captured via {self.lead_source or 'web'}", "at": created_iso},
+                {"event": "Scored", "detail": f"{self.score}/100 ({self.tier}) · {d['next_action']}", "at": created_iso},
+            ]
+            if self.generated_email_body:
+                timeline.append({"event": "Drafted", "detail": f"First draft prepared ({self.draft_source or 'template'})", "at": created_iso})
+            if self.status == "sent":
+                timeline.append({"event": "Approved (simulated)", "detail": "First follow-up approved and sent (simulated)", "at": d["first_sent_at"] or created_iso})
+        if d["followup_due"] and not any(item.get("event") == "Follow-up due" for item in timeline):
+            timeline.append({"event": "Follow-up due", "detail": "Second follow-up reminder is due", "at": d["followup_due_at"]})
+        d["activities"] = timeline
         return d
