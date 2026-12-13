@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CloseLine — Know who to contact first, and what to say</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('closeline-theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <style>
+    :root,
+    [data-theme="dark"] {
+      --bg: #0A0A0A;
+      --surface: #121212;
+      --surface-soft: rgba(18, 18, 18, 0.82);
+      --border: #262626;
+      --text: #FAFAFA;
+      --muted: #A3A3A3;
+      --btn-primary-bg: #FAFAFA;
+      --btn-primary-text: #0A0A0A;
+      --btn-primary-hover: #E5E5E5;
+      --pill-bg: rgba(18, 18, 18, 0.78);
+      --pill-active: rgba(255, 255, 255, 0.10);
+      --wave-a: rgba(255, 255, 255, 0.24);
+      --wave-b: rgba(180, 180, 180, 0.16);
+      --wave-c: rgba(120, 120, 120, 0.12);
+      --focus-ring: #FAFAFA;
+      --bar-track: #262626;
+      --chip-bg: #1A1A1A;
+    }
+
+    [data-theme="light"] {
+      --bg: #FFFFFF;
+      --surface: #FAFAFA;
+      --surface-soft: rgba(250, 250, 250, 0.86);
+      --border: #E5E5E5;
+      --text: #0A0A0A;
+      --muted: #525252;
+      --btn-primary-bg: #0A0A0A;
+      --btn-primary-text: #FFFFFF;
+      --btn-primary-hover: #262626;
+      --pill-bg: rgba(255, 255, 255, 0.82);
+      --pill-active: rgba(10, 10, 10, 0.06);
+      --wave-a: rgba(10, 10, 10, 0.10);
+      --wave-b: rgba(115, 115, 115, 0.14);
+      --wave-c: rgba(163, 163, 163, 0.16);
+      --focus-ring: #0A0A0A;
+      --bar-track: #E5E5E5;
+      --chip-bg: #F3F3F3;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--bg);
+      color: var(--text);
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    a:focus-visible,
+    button:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 3px;
+    }
+
+    .wave-backdrop {
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 560px;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 0;
+      -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.7) 58%, rgba(0, 0, 0, 0) 100%);
+      mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.7) 58%, rgba(0, 0, 0, 0) 100%);
+    }
+
+    .surface-card {
+      background-color: var(--surface-soft);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(16px);
+    }
+
+    .pill-nav {
+      background-color: var(--pill-bg);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+    }
+
+    .btn-primary {
+      background-color: var(--btn-primary-bg);
+      color: var(--btn-primary-text);
+      transition: background-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .btn-primary:hover {
+      background-color: var(--btn-primary-hover);
+    }
+
+    .btn-secondary {
+      background-color: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .btn-secondary:hover {
+      background-color: var(--pill-active);
+    }
+
+    .nav-link {
+      color: var(--muted);
+      transition: color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .nav-link:hover {
+      color: var(--text);
+      background-color: var(--pill-active);
+    }
+  </style>
+</head>
+<body class="min-h-screen relative selection:bg-neutral-500/30">
+  <!-- Soft silver blurred wave gradient at the top -->
+  <div class="wave-backdrop" aria-hidden="true">
+    <svg viewBox="0 0 1440 560" preserveAspectRatio="none" class="w-full h-full">
+      <defs>
+        <filter id="silverBlur" x="-20%" y="-20%" width="140%" height="140%">
+          <feGaussianBlur stdDeviation="52" />
+        </filter>
+      </defs>
+      <g filter="url(#silverBlur)">
+        <path d="M-120,60 C220,260 540,-80 860,150 C1120,335 1300,80 1560,210 L1560,-100 L-120,-100 Z" fill="var(--wave-a)" />
+        <path d="M-80,220 C260,40 480,360 880,120 C1160,-40 1320,240 1540,120 L1540,420 C1220,300 940,450 560,290 C280,170 90,340 -80,280 Z" fill="var(--wave-b)" />
+        <ellipse cx="420" cy="90" rx="340" ry="130" fill="var(--wave-a)" />
+        <ellipse cx="1060" cy="140" rx="380" ry="150" fill="var(--wave-c)" />
+      </g>
+    </svg>
+  </div>
+
+  <!-- Floating pill navbar -->
+  <header class="sticky top-4 z-30 px-4">
+    <nav aria-label="Main navigation" class="pill-nav mx-auto max-w-3xl rounded-full px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+      <div class="flex items-center gap-1 sm:gap-2">
+        <a href="/" class="rounded-full px-3 py-1.5 text-sm font-semibold tracking-tight" style="color: var(--text);">CloseLine</a>
+        <a href="#how-it-works" class="nav-link rounded-full px-3 py-1.5 text-sm font-medium">How it works</a>
+        <a href="#features" class="nav-link rounded-full px-3 py-1.5 text-sm font-medium">Features</a>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          id="themeToggle"
+          type="button"
+          class="nav-link rounded-full p-2 inline-flex items-center justify-center"
+          aria-label="Toggle color theme"
+          title="Toggle color theme"
+        >
+          <svg id="iconSun" class="w-4 h-4 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="iconMoon" class="w-4 h-4 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <a href="/app" class="btn-primary rounded-full px-4 py-1.5 text-sm font-medium whitespace-nowrap">Open dashboard</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="relative z-10 max-w-6xl mx-auto px-6 pt-16 pb-24 sm:pt-24 space-y-28 sm:space-y-36">
+    <!-- Hero + Example Hot Lead Preview -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-10 items-center">
+      <div class="lg:col-span-6 space-y-7">
+        <h1 class="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight leading-[1.08]" style="color: var(--text);">
+          Know who to contact first, and what to say.
+        </h1>
+        <p class="text-base sm:text-lg leading-relaxed max-w-xl" style="color: var(--muted);">
+          CloseLine scores every new inquiry, shows why it matters, and drafts the follow-up for you to review.
+        </p>
+        <div class="flex flex-wrap items-center gap-3 pt-1">
+          <a href="/app" class="btn-primary rounded-xl px-5 py-3 text-sm font-semibold inline-flex items-center gap-2">
+            Open dashboard
+            <span aria-hidden="true">→</span>
+          </a>
+          <a href="#how-it-works" class="btn-secondary rounded-xl px-5 py-3 text-sm font-medium inline-flex items-center">
+            See how it works
+          </a>
+        </div>
+      </div>
+
+      <div class="lg:col-span-6">
+        <div class="surface-card rounded-3xl p-6 sm:p-7 space-y-5 shadow-2xl">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <span class="inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider mb-2" style="background-color: var(--chip-bg); color: var(--muted); border: 1px solid var(--border);">
+                Example
+              </span>
+              <h2 class="text-xl font-bold tracking-tight" style="color: var(--text);">Priya Nair</h2>
+              <p class="text-sm" style="color: var(--muted);">VP Marketing · Acme FinTech</p>
+            </div>
+            <div class="text-right space-y-1">
+              <span class="btn-primary inline-flex items-center rounded-full px-3 py-1 text-xs font-semibold tabular-nums">
+                94/100 · Hot
+              </span>
+              <div class="text-xs font-medium" style="color: var(--muted);">Next: Call today</div>
+            </div>
+          </div>
+
+          <div class="space-y-3 py-4 border-y" style="border-color: var(--border);">
+            <div>
+              <div class="flex justify-between text-xs font-medium mb-1.5">
+                <span style="color: var(--muted);">Firmographic fit</span>
+                <span class="tabular-nums font-semibold" style="color: var(--text);">37/40</span>
+              </div>
+              <div class="h-1.5 rounded-full overflow-hidden" style="background-color: var(--bar-track);">
+                <div class="h-full rounded-full" style="width: 92.5%; background-color: var(--text);"></div>
+              </div>
+            </div>
+            <div>
+              <div class="flex justify-between text-xs font-medium mb-1.5">
+                <span style="color: var(--muted);">Behavioural intent</span>
+                <span class="tabular-nums font-semibold" style="color: var(--text);">57/60</span>
+              </div>
+              <div class="h-1.5 rounded-full overflow-hidden" style="background-color: var(--bar-track);">
+                <div class="h-full rounded-full" style="width: 95%; background-color: var(--muted);"></div>
+              </div>
+            </div>
+            <ul class="flex flex-wrap gap-1.5 pt-1">
+              <li class="rounded-md px-2.5 py-1 text-xs" style="background-color: var(--chip-bg); color: var(--text); border: 1px solid var(--border);">Pricing page views (+30)</li>
+              <li class="rounded-md px-2.5 py-1 text-xs" style="background-color: var(--chip-bg); color: var(--text); border: 1px solid var(--border);">Decision-maker (+15)</li>
+              <li class="rounded-md px-2.5 py-1 text-xs" style="background-color: var(--chip-bg); color: var(--text); border: 1px solid var(--border);">Active 2 days ago (+15)</li>
+              <li class="rounded-md px-2.5 py-1 text-xs" style="background-color: var(--chip-bg); color: var(--text); border: 1px solid var(--border);">500 employees (+12)</li>
+              <li class="rounded-md px-2.5 py-1 text-xs" style="background-color: var(--chip-bg); color: var(--text); border: 1px solid var(--border);">Website visits (+12)</li>
+              <li class="rounded-md px-2.5 py-1 text-xs" style="background-color: var(--chip-bg); color: var(--text); border: 1px solid var(--border);">Target industry (+10)</li>
+            </ul>
+          </div>
+
+          <div class="rounded-2xl p-4 space-y-2 text-sm" style="background-color: var(--bg); border: 1px solid var(--border);">
+            <div class="flex items-center justify-between gap-2 text-xs" style="color: var(--muted);">
+              <span class="font-semibold uppercase tracking-wider">Follow-up draft · Template</span>
+              <span>Approval is simulated</span>
+            </div>
+            <div class="font-semibold" style="color: var(--text);">Priya, faster lead follow-up at Acme FinTech</div>
+            <p class="text-sm leading-relaxed" style="color: var(--muted);">
+              Hi Priya, Thank you for your interest. CloseLine helps FinTech teams see which leads to contact first and follow up quickly. Could we book 20 minutes this week?
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- How it works -->
+    <section id="how-it-works" class="scroll-mt-24 space-y-10">
+      <div class="max-w-2xl space-y-3">
+        <p class="text-xs font-semibold uppercase tracking-widest" style="color: var(--muted);">How it works</p>
+        <h2 class="text-3xl sm:text-4xl font-bold tracking-tight" style="color: var(--text);">From raw inquiry to ready-to-review draft.</h2>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div class="surface-card rounded-2xl p-6 space-y-3">
+          <div class="text-xs font-semibold tabular-nums" style="color: var(--muted);">01</div>
+          <h3 class="text-xl font-bold tracking-tight" style="color: var(--text);">Capture</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Ingest inquiries via <code class="text-xs px-1.5 py-0.5 rounded" style="background-color: var(--chip-bg); border: 1px solid var(--border);">/api/leads/ingest</code>, upload a CSV file, or test an inquiry directly in the Try it live form.
+          </p>
+        </div>
+
+        <div class="surface-card rounded-2xl p-6 space-y-3">
+          <div class="text-xs font-semibold tabular-nums" style="color: var(--muted);">02</div>
+          <h3 class="text-xl font-bold tracking-tight" style="color: var(--text);">Score</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Rule-based scoring adds firmographic fit (up to 40) and behavioural intent (up to 60), assigns Hot, Warm, or Cold, and sets the next action.
+          </p>
+        </div>
+
+        <div class="surface-card rounded-2xl p-6 space-y-3">
+          <div class="text-xs font-semibold tabular-nums" style="color: var(--muted);">03</div>
+          <h3 class="text-xl font-bold tracking-tight" style="color: var(--text);">Follow up</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Hot leads get an automatic background draft. Review the subject and body in the Contact now queue, edit if needed, and mark sent (simulated).
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features (strictly from the codebase) -->
+    <section id="features" class="scroll-mt-24 space-y-10">
+      <div class="max-w-2xl space-y-3">
+        <p class="text-xs font-semibold uppercase tracking-widest" style="color: var(--muted);">Features</p>
+        <h2 class="text-3xl sm:text-4xl font-bold tracking-tight" style="color: var(--text);">Built around transparent triage.</h2>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div class="surface-card rounded-2xl p-6 space-y-2.5">
+          <h3 class="text-base font-bold" style="color: var(--text);">Contact now queue</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Lists unsent leads with Hot leads first, then longest waiting, highlighting leads waiting over 24 hours.
+          </p>
+        </div>
+
+        <div class="surface-card rounded-2xl p-6 space-y-2.5">
+          <h3 class="text-base font-bold" style="color: var(--text);">Fit &amp; Intent breakdown</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Displays Fit (out of 40) and Intent (out of 60) as separate bars with every point-scoring reason shown beneath each.
+          </p>
+        </div>
+
+        <div class="surface-card rounded-2xl p-6 space-y-2.5">
+          <h3 class="text-base font-bold" style="color: var(--text);">Rule-based next actions</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Maps each tier to a concrete step: Call today for Hot, Send industry example for Warm, and Add to nurture list for Cold.
+          </p>
+        </div>
+
+        <div class="surface-card rounded-2xl p-6 space-y-2.5">
+          <h3 class="text-base font-bold" style="color: var(--text);">AI or template drafting</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Drafts follow-ups using Anthropic when an API key is configured, and falls back to the built-in template otherwise.
+          </p>
+        </div>
+
+        <div class="surface-card rounded-2xl p-6 space-y-2.5">
+          <h3 class="text-base font-bold" style="color: var(--text);">Try it live &amp; CSV upload</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Test scoring and drafting live with simulated behaviour inputs, import leads via CSV, or generate synthetic sample leads.
+          </p>
+        </div>
+
+        <div class="surface-card rounded-2xl p-6 space-y-2.5">
+          <h3 class="text-base font-bold" style="color: var(--text);">Simulated send approval</h3>
+          <p class="text-sm leading-relaxed" style="color: var(--muted);">
+            Edit the generated subject and email body in the review panel and approve to record sent status (simulated) in SQLite.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Closing CTA -->
+    <section class="surface-card rounded-3xl p-8 sm:p-12 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
+      <div class="space-y-2">
+        <h2 class="text-2xl sm:text-3xl font-bold tracking-tight" style="color: var(--text);">
+          Your next best lead shouldn't have to wait.
+        </h2>
+        <p class="text-sm" style="color: var(--muted);">
+          Local SQLite demo with synthetic lead data. Email sending is simulated.
+        </p>
+      </div>
+      <a href="/app" class="btn-primary rounded-xl px-6 py-3 text-sm font-semibold whitespace-nowrap inline-flex items-center gap-2">
+        Open dashboard
+        <span aria-hidden="true">→</span>
+      </a>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var btn = document.getElementById('themeToggle');
+      var sun = document.getElementById('iconSun');
+      var moon = document.getElementById('iconMoon');
+
+      function syncIcons() {
+        var isDark = root.dataset.theme !== 'light';
+        sun.classList.toggle('hidden', !isDark);
+        moon.classList.toggle('hidden', isDark);
+        btn.setAttribute('aria-pressed', String(isDark));
+      }
+
+      btn.addEventListener('click', function () {
+        var next = root.dataset.theme === 'light' ? 'dark' : 'light';
+        root.dataset.theme = next;
+        try {
+          localStorage.setItem('closeline-theme', next);
+        } catch (e) {}
+        syncIcons();
+      });
+
+      syncIcons();
+    })();
+  </script>
+</body>
+</html>

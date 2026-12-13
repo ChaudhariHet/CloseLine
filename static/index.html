@@ -1,0 +1,1091 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CloseLine — Dashboard</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('closeline-theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.js"></script>
+  <style>
+    :root,
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0A0A0A;
+      --surface: #121212;
+      --surface-soft: rgba(18, 18, 18, 0.84);
+      --border: #262626;
+      --text: #FAFAFA;
+      --muted: #A3A3A3;
+      --btn-primary-bg: #FAFAFA;
+      --btn-primary-text: #0A0A0A;
+      --btn-primary-hover: #E5E5E5;
+      --pill-bg: rgba(18, 18, 18, 0.80);
+      --pill-active: rgba(255, 255, 255, 0.12);
+      --row-hover: rgba(255, 255, 255, 0.03);
+      --wave-a: rgba(255, 255, 255, 0.22);
+      --wave-b: rgba(180, 180, 180, 0.14);
+      --wave-c: rgba(120, 120, 120, 0.10);
+      --focus-ring: #FAFAFA;
+      --bar-track: #262626;
+      --chip-bg: #1A1A1A;
+      --backdrop: rgba(0, 0, 0, 0.65);
+      --overdue-bg: rgba(239, 68, 68, 0.14);
+      --overdue-border: rgba(239, 68, 68, 0.40);
+      --overdue-text: #FCA5A5;
+      --overdue-accent: #EF4444;
+    }
+
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #FFFFFF;
+      --surface: #FAFAFA;
+      --surface-soft: rgba(250, 250, 250, 0.88);
+      --border: #E5E5E5;
+      --text: #0A0A0A;
+      --muted: #525252;
+      --btn-primary-bg: #0A0A0A;
+      --btn-primary-text: #FFFFFF;
+      --btn-primary-hover: #262626;
+      --pill-bg: rgba(255, 255, 255, 0.85);
+      --pill-active: rgba(10, 10, 10, 0.08);
+      --row-hover: rgba(10, 10, 10, 0.025);
+      --wave-a: rgba(10, 10, 10, 0.10);
+      --wave-b: rgba(115, 115, 115, 0.14);
+      --wave-c: rgba(163, 163, 163, 0.16);
+      --focus-ring: #0A0A0A;
+      --bar-track: #E5E5E5;
+      --chip-bg: #F3F3F3;
+      --backdrop: rgba(10, 10, 10, 0.35);
+      --overdue-bg: #FEF2F2;
+      --overdue-border: #FECACA;
+      --overdue-text: #B91C1C;
+      --overdue-accent: #DC2626;
+    }
+
+    html {
+      background-color: var(--bg);
+      color: var(--text);
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    textarea:focus-visible,
+    label:focus-within {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .wave-backdrop {
+      position: fixed;
+      inset: 0 0 auto 0;
+      height: 440px;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 0;
+      -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.65) 55%, rgba(0, 0, 0, 0) 100%);
+      mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.65) 55%, rgba(0, 0, 0, 0) 100%);
+    }
+
+    .surface-card {
+      background-color: var(--surface-soft);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+    }
+
+    .pill-nav {
+      background-color: var(--pill-bg);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+    }
+
+    .btn-primary {
+      background-color: var(--btn-primary-bg);
+      color: var(--btn-primary-text);
+      transition: background-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background-color: var(--btn-primary-hover);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      background-color: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      transition: background-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background-color: var(--pill-active);
+    }
+
+    .btn-secondary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .input-field {
+      background-color: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .input-field::placeholder {
+      color: var(--muted);
+    }
+
+    .input-field option {
+      background-color: var(--surface);
+      color: var(--text);
+    }
+
+    .table-row:hover {
+      background-color: var(--row-hover);
+    }
+
+    .overdue-pill {
+      background-color: var(--overdue-bg);
+      border: 1px solid var(--overdue-border);
+      color: var(--overdue-text);
+    }
+
+    .overdue-row {
+      border-left: 3px solid var(--overdue-accent);
+    }
+  </style>
+</head>
+<body class="min-h-screen relative">
+  <div class="wave-backdrop" aria-hidden="true">
+    <svg viewBox="0 0 1440 440" preserveAspectRatio="none" class="w-full h-full">
+      <defs>
+        <filter id="silverBlur" x="-20%" y="-20%" width="140%" height="140%">
+          <feGaussianBlur stdDeviation="52" />
+        </filter>
+      </defs>
+      <g filter="url(#silverBlur)">
+        <path d="M-120,40 C240,220 560,-70 880,120 C1140,280 1320,60 1560,180 L1560,-100 L-120,-100 Z" fill="var(--wave-a)" />
+        <path d="M-80,180 C260,30 500,300 890,95 C1170,-40 1340,200 1540,95 L1540,360 C1220,250 940,380 560,240 C280,140 90,280 -80,220 Z" fill="var(--wave-b)" />
+        <ellipse cx="400" cy="70" rx="320" ry="110" fill="var(--wave-a)" />
+        <ellipse cx="1080" cy="110" rx="360" ry="130" fill="var(--wave-c)" />
+      </g>
+    </svg>
+  </div>
+
+  <div id="root" class="relative z-10"></div>
+
+  <script>
+    const h = htm.bind(React.createElement);
+    const { useState, useEffect, useMemo } = React;
+
+    const TIER_RANK = { Hot: 0, Warm: 1, Cold: 2 };
+    const STATUS_LABEL = {
+      new: 'New',
+      drafted: 'Draft ready',
+      sent: 'Sent (simulated)'
+    };
+
+    function waitMins(iso) {
+      if (!iso) return 0;
+      return Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000));
+    }
+
+    function isOver24h(lead) {
+      return lead && lead.status !== 'sent' && waitMins(lead.created_at) > 24 * 60;
+    }
+
+    function fmtWait(iso) {
+      const m = waitMins(iso);
+      const hr = Math.floor(m / 60);
+      const d = Math.floor(hr / 24);
+      if (d >= 1) return `${d}d ${hr % 24}h`;
+      if (hr >= 1) return `${hr}h ${m % 60}m`;
+      return `${m}m`;
+    }
+
+    function topReason(reasons) {
+      if (!reasons || !reasons.length) return '—';
+      return [...reasons].sort((a, b) => {
+        const pa = Number((a.match(/\(\+(\d+)\)/) || [0, 0])[1]);
+        const pb = Number((b.match(/\(\+(\d+)\)/) || [0, 0])[1]);
+        return pb - pa;
+      })[0];
+    }
+
+    function TierBadge({ tier, score }) {
+      const style =
+        tier === 'Hot'
+          ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-text)', border: '1px solid transparent' }
+          : tier === 'Warm'
+            ? { backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }
+            : { backgroundColor: 'transparent', color: 'var(--muted)', border: '1px solid var(--border)' };
+
+      return h`
+        <span
+          class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold tabular-nums whitespace-nowrap"
+          style=${style}
+        >
+          ${score} · ${tier}
+        </span>
+      `;
+    }
+
+    function ScoreBreakdown({ lead }) {
+      const fit = lead.fit_score ?? 0;
+      const intent = lead.intent_score ?? 0;
+      const fitReasons = lead.fit_reasons || [];
+      const intentReasons = lead.intent_reasons || [];
+
+      return h`
+        <div class="space-y-4 py-4 border-y" style=${{ borderColor: 'var(--border)' }}>
+          <div>
+            <div class="flex justify-between text-xs font-semibold mb-1.5">
+              <span style=${{ color: 'var(--text)' }}>Firmographic fit</span>
+              <span class="tabular-nums" style=${{ color: 'var(--text)' }}>${fit}/40</span>
+            </div>
+            <div class="h-1.5 rounded-full overflow-hidden" style=${{ backgroundColor: 'var(--bar-track)' }}>
+              <div class="h-full rounded-full" style=${{ width: (fit / 40 * 100) + '%', backgroundColor: 'var(--text)' }}></div>
+            </div>
+            <ul class="flex flex-wrap gap-1.5 mt-2">
+              ${fitReasons.length
+                ? fitReasons.map(r => h`<li key=${r} class="rounded-md px-2 py-0.5 text-xs" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>${r}</li>`)
+                : h`<li class="text-xs" style=${{ color: 'var(--muted)' }}>No fit signals</li>`}
+            </ul>
+          </div>
+
+          <div>
+            <div class="flex justify-between text-xs font-semibold mb-1.5">
+              <span style=${{ color: 'var(--text)' }}>Behavioural intent</span>
+              <span class="tabular-nums" style=${{ color: 'var(--text)' }}>${intent}/60</span>
+            </div>
+            <div class="h-1.5 rounded-full overflow-hidden" style=${{ backgroundColor: 'var(--bar-track)' }}>
+              <div class="h-full rounded-full" style=${{ width: (intent / 60 * 100) + '%', backgroundColor: 'var(--muted)' }}></div>
+            </div>
+            <ul class="flex flex-wrap gap-1.5 mt-2">
+              ${intentReasons.length
+                ? intentReasons.map(r => h`<li key=${r} class="rounded-md px-2 py-0.5 text-xs" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>${r}</li>`)
+                : h`<li class="text-xs" style=${{ color: 'var(--muted)' }}>No recent intent signals</li>`}
+            </ul>
+          </div>
+        </div>
+      `;
+    }
+
+    function ThemeIcon({ theme }) {
+      if (theme === 'dark') {
+        return h`
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+        `;
+      }
+      return h`
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      `;
+    }
+
+    function App() {
+      const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || 'dark');
+      const [leads, setLeads] = useState([]);
+      const [tab, setTab] = useState('queue');
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState('');
+      const [statusMsg, setStatusMsg] = useState('');
+      const [busy, setBusy] = useState(false);
+
+      const [q, setQ] = useState('');
+      const [tier, setTier] = useState('All');
+      const [sel, setSel] = useState(null);
+
+      const [form, setForm] = useState({
+        full_name: '',
+        email: '',
+        company_name: '',
+        company_size: 250,
+        industry: 'SaaS',
+        job_title: 'VP Sales',
+        website_visits: 8,
+        pricing_page_views: 2,
+        last_active_days: 1
+      });
+      const [liveRes, setLiveRes] = useState(null);
+
+      function toggleTheme() {
+        const next = theme === 'light' ? 'dark' : 'light';
+        document.documentElement.dataset.theme = next;
+        setTheme(next);
+        try {
+          localStorage.setItem('closeline-theme', next);
+        } catch (e) {}
+      }
+
+      async function load() {
+        setError('');
+        try {
+          const r = await fetch('/api/leads');
+          if (!r.ok) throw new Error('Server returned ' + r.status);
+          const data = await r.json();
+          setLeads(data);
+        } catch (e) {
+          setError('Cannot load leads from the server. Check that the backend is running.');
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      useEffect(() => { load(); }, []);
+
+      const panelOpen = Boolean(sel);
+
+      useEffect(() => {
+        if (!panelOpen) return;
+        const prevBody = document.body.style.overflow;
+        const prevHtml = document.documentElement.style.overflow;
+        document.body.style.overflow = 'hidden';
+        document.documentElement.style.overflow = 'hidden';
+        function onKey(e) {
+          if (e.key === 'Escape') setSel(null);
+        }
+        window.addEventListener('keydown', onKey);
+        return () => {
+          document.body.style.overflow = prevBody;
+          document.documentElement.style.overflow = prevHtml;
+          window.removeEventListener('keydown', onKey);
+        };
+      }, [panelOpen]);
+
+      async function post(url, opts = {}) {
+        setBusy(true);
+        setError('');
+        setStatusMsg('');
+        try {
+          const r = await fetch(url, { method: 'POST', ...opts });
+          if (!r.ok) throw new Error('Request failed');
+          const d = await r.json();
+          await load();
+          return d;
+        } catch (e) {
+          setError('Action failed. Check your input and server log.');
+          return null;
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function uploadCsv(e) {
+        const file = e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        const fd = new FormData();
+        fd.append('file', file);
+        const d = await post('/api/leads/upload-csv', { body: fd });
+        if (d) setStatusMsg(`Imported ${d.added} leads (skipped ${d.skipped_rows.length} rows).`);
+      }
+
+      async function submitLive(e) {
+        e.preventDefault();
+        const payload = {
+          ...form,
+          company_size: Number(form.company_size),
+          website_visits: Number(form.website_visits),
+          pricing_page_views: Number(form.pricing_page_views),
+          last_active_days: Number(form.last_active_days)
+        };
+        let d = await post('/api/leads/ingest', {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (d && !d.generated_email_body) {
+          d = (await post(`/api/leads/${d.id}/generate-followup`)) || d;
+        }
+        if (d) {
+          setLiveRes(d);
+          setStatusMsg(`Scored ${d.full_name} (${d.score}/100 · ${d.tier}) and prepared a draft.`);
+        }
+      }
+
+      const unsentLeads = useMemo(() => (
+        [...leads]
+          .filter(l => l.status !== 'sent')
+          .sort((a, b) =>
+            (TIER_RANK[a.tier] ?? 9) - (TIER_RANK[b.tier] ?? 9) ||
+            (Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0)) ||
+            (b.score - a.score)
+          )
+      ), [leads]);
+
+      const filteredQueue = useMemo(() => (
+        unsentLeads.filter(l =>
+          (tier === 'All' || l.tier === tier) &&
+          (l.full_name + ' ' + l.company_name + ' ' + l.job_title).toLowerCase().includes(q.toLowerCase())
+        )
+      ), [unsentLeads, tier, q]);
+
+      const filteredAll = useMemo(() => (
+        leads.filter(l =>
+          (tier === 'All' || l.tier === tier) &&
+          (l.full_name + ' ' + l.company_name + ' ' + l.job_title).toLowerCase().includes(q.toLowerCase())
+        )
+      ), [leads, tier, q]);
+
+      const over24hCount = useMemo(() => unsentLeads.filter(isOver24h).length, [unsentLeads]);
+      const countTier = t => leads.filter(l => l.tier === t).length;
+      const avgScore = leads.length ? Math.round(leads.reduce((a, l) => a + l.score, 0) / leads.length) : 0;
+      const sentCount = leads.filter(l => l.status === 'sent').length;
+
+      const navItems = [
+        { id: 'queue', label: 'Queue', badge: unsentLeads.length },
+        { id: 'all', label: 'All leads', badge: leads.length },
+        { id: 'analytics', label: 'Analytics' },
+        { id: 'live', label: 'Try it live' }
+      ];
+
+      function renderWaitCell(lead) {
+        if (lead.status === 'sent') {
+          return h`<span class="text-xs whitespace-nowrap" style=${{ color: 'var(--muted)' }}>Sent (simulated)</span>`;
+        }
+        if (isOver24h(lead)) {
+          return h`
+            <span class="overdue-pill inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold tabular-nums whitespace-nowrap">
+              ${fmtWait(lead.created_at)}
+            </span>
+          `;
+        }
+        return h`
+          <span class="text-xs tabular-nums whitespace-nowrap" style=${{ color: 'var(--muted)' }}>
+            ${fmtWait(lead.created_at)}
+          </span>
+        `;
+      }
+
+      function renderToolbar(placeholder) {
+        return h`
+          <div class="flex flex-wrap items-center gap-2.5">
+            <input
+              aria-label=${placeholder}
+              class="input-field rounded-xl px-3.5 py-2 text-sm flex-1 min-w-[200px]"
+              placeholder=${placeholder}
+              value=${q}
+              onChange=${e => setQ(e.target.value)}
+            />
+            <select
+              aria-label="Filter by tier"
+              class="input-field rounded-xl px-3.5 py-2 text-sm"
+              value=${tier}
+              onChange=${e => setTier(e.target.value)}
+            >
+              ${['All', 'Hot', 'Warm', 'Cold'].map(t => h`<option key=${t} value=${t}>${t === 'All' ? 'All tiers' : t}</option>`)}
+            </select>
+            ${(q || tier !== 'All') && h`
+              <button class="btn-secondary rounded-xl px-3.5 py-2 text-sm font-medium" onClick=${() => { setQ(''); setTier('All'); }}>
+                Clear
+              </button>
+            `}
+          </div>
+        `;
+      }
+
+      function renderQueue() {
+        return h`
+          <div class="space-y-6">
+            <div class="flex flex-wrap items-end justify-between gap-4">
+              <div class="space-y-1">
+                <h1 class="text-3xl sm:text-4xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Contact now</h1>
+                <p class="text-sm" style=${{ color: 'var(--muted)' }}>
+                  Unsent leads ordered by Hot tier first, then longest waiting.
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="surface-card rounded-full px-3 py-1 font-medium tabular-nums" style=${{ color: 'var(--text)' }}>
+                  ${unsentLeads.length} unsent
+                </span>
+                ${over24hCount > 0 && h`
+                  <span class="overdue-pill rounded-full px-3 py-1 font-semibold tabular-nums">
+                    ${over24hCount} waiting over 24h
+                  </span>
+                `}
+              </div>
+            </div>
+
+            ${renderToolbar('Search name, company, or role')}
+
+            ${filteredQueue.length === 0 ? h`
+              <div class="surface-card rounded-2xl p-10 text-center space-y-3">
+                <p class="text-base font-semibold" style=${{ color: 'var(--text)' }}>
+                  ${unsentLeads.length === 0 ? 'All caught up — no unsent leads in the queue.' : 'No queued leads match your search or tier filter.'}
+                </p>
+                <p class="text-sm" style=${{ color: 'var(--muted)' }}>
+                  ${unsentLeads.length === 0 ? 'Add a sample lead or test a new inquiry in Try it live.' : 'Clear your filters to view the full queue.'}
+                </p>
+                <div class="flex justify-center gap-2.5 pt-2">
+                  ${unsentLeads.length > 0
+                    ? h`<button class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium" onClick=${() => { setQ(''); setTier('All'); }}>Clear filters</button>`
+                    : h`
+                        <button class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick=${() => setTab('live')}>Try it live</button>
+                        <button class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium" disabled=${busy} onClick=${() => post('/api/leads/sample')}>Add sample lead</button>
+                      `}
+                </div>
+              </div>
+            ` : h`
+              <div class="hidden md:block surface-card rounded-2xl overflow-hidden">
+                <table class="w-full text-sm text-left">
+                  <thead class="border-b text-[11px] font-semibold uppercase tracking-wider" style=${{ borderColor: 'var(--border)', color: 'var(--muted)' }}>
+                    <tr>
+                      <th class="py-3 px-4">Name</th>
+                      <th class="py-3 px-4">Company</th>
+                      <th class="py-3 px-4">Score</th>
+                      <th class="py-3 px-4">Waiting</th>
+                      <th class="py-3 px-4">Top reason</th>
+                      <th class="py-3 px-4">Next action</th>
+                      <th class="py-3 px-4 text-right">Draft</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredQueue.map(l => h`
+                      <tr
+                        key=${l.id}
+                        class=${'table-row border-b last:border-b-0 ' + (isOver24h(l) ? 'overdue-row' : '')}
+                        style=${{ borderColor: 'var(--border)' }}
+                      >
+                        <td class="py-2.5 px-4">
+                          <div class="font-semibold" style=${{ color: 'var(--text)' }}>${l.full_name}</div>
+                          <div class="text-xs" style=${{ color: 'var(--muted)' }}>${l.job_title}</div>
+                        </td>
+                        <td class="py-2.5 px-4" style=${{ color: 'var(--text)' }}>${l.company_name}</td>
+                        <td class="py-2.5 px-4"><${TierBadge} tier=${l.tier} score=${l.score} /></td>
+                        <td class="py-2.5 px-4">${renderWaitCell(l)}</td>
+                        <td class="py-2.5 px-4 text-xs" style=${{ color: 'var(--muted)' }}>${topReason(l.score_reasons)}</td>
+                        <td class="py-2.5 px-4 text-xs font-medium whitespace-nowrap" style=${{ color: 'var(--text)' }}>${l.next_action}</td>
+                        <td class="py-2.5 px-4 text-right">
+                          <button class="btn-primary rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap" onClick=${() => setSel(l)}>
+                            Review draft
+                          </button>
+                        </td>
+                      </tr>
+                    `)}
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="md:hidden space-y-3">
+                ${filteredQueue.map(l => h`
+                  <div
+                    key=${l.id}
+                    class=${'surface-card rounded-2xl p-4 space-y-3 ' + (isOver24h(l) ? 'overdue-row' : '')}
+                  >
+                    <div class="flex items-start justify-between gap-2">
+                      <div>
+                        <div class="font-semibold text-sm" style=${{ color: 'var(--text)' }}>${l.full_name}</div>
+                        <div class="text-xs" style=${{ color: 'var(--muted)' }}>${l.job_title} · ${l.company_name}</div>
+                      </div>
+                      <${TierBadge} tier=${l.tier} score=${l.score} />
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span style=${{ color: 'var(--muted)' }}>${topReason(l.score_reasons)}</span>
+                      ${renderWaitCell(l)}
+                    </div>
+                    <div class="flex items-center justify-between gap-2 pt-2 border-t" style=${{ borderColor: 'var(--border)' }}>
+                      <span class="text-xs font-medium" style=${{ color: 'var(--text)' }}>${l.next_action}</span>
+                      <button class="btn-primary rounded-lg px-3 py-1.5 text-xs font-semibold" onClick=${() => setSel(l)}>
+                        Review draft
+                      </button>
+                    </div>
+                  </div>
+                `)}
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      function renderAllLeads() {
+        return h`
+          <div class="space-y-6">
+            <div class="flex flex-wrap items-end justify-between gap-4">
+              <div class="space-y-1">
+                <h1 class="text-3xl sm:text-4xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>All leads</h1>
+                <p class="text-sm" style=${{ color: 'var(--muted)' }}>
+                  All ${leads.length} leads sorted by score, including sent (simulated).
+                </p>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button class="btn-secondary rounded-xl px-3.5 py-2 text-sm font-medium" disabled=${busy} onClick=${() => post('/api/leads/sample')}>
+                  Add sample lead
+                </button>
+                <label class="btn-primary rounded-xl px-3.5 py-2 text-sm font-semibold cursor-pointer inline-flex items-center">
+                  Upload CSV
+                  <input type="file" accept=".csv" class="sr-only" onChange=${uploadCsv} />
+                </label>
+              </div>
+            </div>
+
+            ${renderToolbar('Search name, company, or role')}
+
+            ${filteredAll.length === 0 ? h`
+              <div class="surface-card rounded-2xl p-10 text-center space-y-3">
+                <p class="text-base font-semibold" style=${{ color: 'var(--text)' }}>No leads match your view.</p>
+                <div class="flex justify-center gap-2 pt-1">
+                  ${(q || tier !== 'All')
+                    ? h`<button class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium" onClick=${() => { setQ(''); setTier('All'); }}>Clear filters</button>`
+                    : h`<button class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" disabled=${busy} onClick=${() => post('/api/leads/sample')}>Add sample lead</button>`}
+                </div>
+              </div>
+            ` : h`
+              <div class="hidden md:block surface-card rounded-2xl overflow-hidden">
+                <table class="w-full text-sm text-left">
+                  <thead class="border-b text-[11px] font-semibold uppercase tracking-wider" style=${{ borderColor: 'var(--border)', color: 'var(--muted)' }}>
+                    <tr>
+                      <th class="py-3 px-4">Name</th>
+                      <th class="py-3 px-4">Company</th>
+                      <th class="py-3 px-4">Score</th>
+                      <th class="py-3 px-4">Waiting</th>
+                      <th class="py-3 px-4">Status</th>
+                      <th class="py-3 px-4">Next action</th>
+                      <th class="py-3 px-4 text-right">Panel</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredAll.map(l => h`
+                      <tr
+                        key=${l.id}
+                        class=${'table-row border-b last:border-b-0 ' + (isOver24h(l) ? 'overdue-row' : '')}
+                        style=${{ borderColor: 'var(--border)' }}
+                      >
+                        <td class="py-2.5 px-4">
+                          <div class="font-semibold" style=${{ color: 'var(--text)' }}>${l.full_name}</div>
+                          <div class="text-xs" style=${{ color: 'var(--muted)' }}>${l.job_title}</div>
+                        </td>
+                        <td class="py-2.5 px-4" style=${{ color: 'var(--text)' }}>${l.company_name}</td>
+                        <td class="py-2.5 px-4"><${TierBadge} tier=${l.tier} score=${l.score} /></td>
+                        <td class="py-2.5 px-4">${renderWaitCell(l)}</td>
+                        <td class="py-2.5 px-4 text-xs whitespace-nowrap" style=${{ color: 'var(--muted)' }}>${STATUS_LABEL[l.status] || l.status}</td>
+                        <td class="py-2.5 px-4 text-xs font-medium whitespace-nowrap" style=${{ color: 'var(--text)' }}>${l.next_action}</td>
+                        <td class="py-2.5 px-4 text-right">
+                          <button class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap" onClick=${() => setSel(l)}>
+                            Review draft
+                          </button>
+                        </td>
+                      </tr>
+                    `)}
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="md:hidden space-y-3">
+                ${filteredAll.map(l => h`
+                  <div
+                    key=${l.id}
+                    class=${'surface-card rounded-2xl p-4 space-y-3 ' + (isOver24h(l) ? 'overdue-row' : '')}
+                  >
+                    <div class="flex items-start justify-between gap-2">
+                      <div>
+                        <div class="font-semibold text-sm" style=${{ color: 'var(--text)' }}>${l.full_name}</div>
+                        <div class="text-xs" style=${{ color: 'var(--muted)' }}>${l.job_title} · ${l.company_name}</div>
+                      </div>
+                      <${TierBadge} tier=${l.tier} score=${l.score} />
+                    </div>
+                    <div class="flex items-center justify-between text-xs">
+                      <span style=${{ color: 'var(--muted)' }}>${STATUS_LABEL[l.status] || l.status}</span>
+                      ${renderWaitCell(l)}
+                    </div>
+                    <div class="flex items-center justify-between pt-2 border-t" style=${{ borderColor: 'var(--border)' }}>
+                      <span class="text-xs font-medium" style=${{ color: 'var(--text)' }}>${l.next_action}</span>
+                      <button class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium" onClick=${() => setSel(l)}>
+                        Review draft
+                      </button>
+                    </div>
+                  </div>
+                `)}
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      function renderAnalytics() {
+        const kpis = [
+          ['Total leads', leads.length],
+          ['In queue (unsent)', unsentLeads.length],
+          ['Hot leads', countTier('Hot')],
+          ['Average score', avgScore],
+          ['Follow-ups sent (simulated)', sentCount]
+        ];
+        const statuses = ['new', 'drafted', 'sent'];
+
+        return h`
+          <div class="space-y-6">
+            <div class="space-y-1">
+              <h1 class="text-3xl sm:text-4xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Analytics</h1>
+              <p class="text-sm" style=${{ color: 'var(--muted)' }}>Live counts calculated from current leads in SQLite.</p>
+            </div>
+
+            ${leads.length === 0 ? h`
+              <div class="surface-card rounded-2xl p-10 text-center space-y-3">
+                <p class="text-base font-semibold" style=${{ color: 'var(--text)' }}>No lead data yet.</p>
+                <button class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick=${() => setTab('live')}>Try it live</button>
+              </div>
+            ` : h`
+              <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                ${kpis.map(([label, val]) => h`
+                  <div key=${label} class="surface-card rounded-2xl p-4">
+                    <div class="text-xs" style=${{ color: 'var(--muted)' }}>${label}</div>
+                    <div class="text-3xl font-bold tabular-nums mt-1.5" style=${{ color: 'var(--text)' }}>${val}</div>
+                  </div>
+                `)}
+              </div>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="surface-card rounded-2xl p-5 space-y-4">
+                  <h2 class="text-sm font-semibold" style=${{ color: 'var(--text)' }}>Leads by tier</h2>
+                  ${['Hot', 'Warm', 'Cold'].map(t => {
+                    const n = countTier(t);
+                    const pct = leads.length ? Math.round(n / leads.length * 100) : 0;
+                    return h`
+                      <div key=${t} class="space-y-1.5">
+                        <div class="flex justify-between text-xs">
+                          <span class="font-medium" style=${{ color: 'var(--text)' }}>${t}</span>
+                          <span class="tabular-nums" style=${{ color: 'var(--muted)' }}>${n} (${pct}%)</span>
+                        </div>
+                        <div class="h-2 rounded-full overflow-hidden" style=${{ backgroundColor: 'var(--bar-track)' }}>
+                          <div class="h-full rounded-full" style=${{ width: pct + '%', backgroundColor: 'var(--text)' }}></div>
+                        </div>
+                      </div>
+                    `;
+                  })}
+                </div>
+
+                <div class="surface-card rounded-2xl p-5 space-y-4">
+                  <h2 class="text-sm font-semibold" style=${{ color: 'var(--text)' }}>Follow-up status</h2>
+                  ${statuses.map(st => {
+                    const n = leads.filter(l => l.status === st).length;
+                    const pct = leads.length ? Math.round(n / leads.length * 100) : 0;
+                    return h`
+                      <div key=${st} class="space-y-1.5">
+                        <div class="flex justify-between text-xs">
+                          <span class="font-medium" style=${{ color: 'var(--text)' }}>${STATUS_LABEL[st]}</span>
+                          <span class="tabular-nums" style=${{ color: 'var(--muted)' }}>${n} (${pct}%)</span>
+                        </div>
+                        <div class="h-2 rounded-full overflow-hidden" style=${{ backgroundColor: 'var(--bar-track)' }}>
+                          <div class="h-full rounded-full" style=${{ width: pct + '%', backgroundColor: 'var(--muted)' }}></div>
+                        </div>
+                      </div>
+                    `;
+                  })}
+                </div>
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      function renderTryItLive() {
+        return h`
+          <div class="space-y-6 max-w-3xl">
+            <div class="space-y-1">
+              <h1 class="text-3xl sm:text-4xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Try it live</h1>
+              <p class="text-sm" style=${{ color: 'var(--muted)' }}>
+                Submit an inquiry to <code class="text-xs px-1.5 py-0.5 rounded" style=${{ backgroundColor: 'var(--chip-bg)', border: '1px solid var(--border)' }}>/api/leads/ingest</code> and inspect the score, reasons, and draft.
+              </p>
+            </div>
+
+            <form onSubmit=${submitLive} class="surface-card rounded-2xl p-5 sm:p-6 space-y-5 text-sm">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label class="block font-medium" style=${{ color: 'var(--text)' }}>Full name
+                  <input required class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.full_name} onChange=${e => setForm({ ...form, full_name: e.target.value })} placeholder="Priya Nair" />
+                </label>
+                <label class="block font-medium" style=${{ color: 'var(--text)' }}>Work email
+                  <input required type="email" class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.email} onChange=${e => setForm({ ...form, email: e.target.value })} placeholder="priya@example.com" />
+                </label>
+                <label class="block font-medium" style=${{ color: 'var(--text)' }}>Company
+                  <input required class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.company_name} onChange=${e => setForm({ ...form, company_name: e.target.value })} placeholder="Acme FinTech" />
+                </label>
+                <label class="block font-medium" style=${{ color: 'var(--text)' }}>Job title
+                  <input required class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.job_title} onChange=${e => setForm({ ...form, job_title: e.target.value })} placeholder="VP Marketing" />
+                </label>
+                <label class="block font-medium" style=${{ color: 'var(--text)' }}>Industry
+                  <select class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.industry} onChange=${e => setForm({ ...form, industry: e.target.value })}>
+                    ${['SaaS', 'FinTech', 'Manufacturing', 'Healthcare', 'Retail', 'Education', 'Other'].map(x => h`<option key=${x}>${x}</option>`)}
+                  </select>
+                </label>
+                <label class="block font-medium" style=${{ color: 'var(--text)' }}>Company size
+                  <input required type="number" min="1" class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.company_size} onChange=${e => setForm({ ...form, company_size: e.target.value })} />
+                </label>
+              </div>
+
+              <div class="pt-4 border-t space-y-3" style=${{ borderColor: 'var(--border)' }}>
+                <div class="text-xs font-semibold uppercase tracking-wider" style=${{ color: 'var(--muted)' }}>
+                  Simulated behaviour signals
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <label class="block font-medium" style=${{ color: 'var(--text)' }}>Website visits (simulated)
+                    <input required type="number" min="0" class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.website_visits} onChange=${e => setForm({ ...form, website_visits: e.target.value })} />
+                  </label>
+                  <label class="block font-medium" style=${{ color: 'var(--text)' }}>Pricing page views (simulated)
+                    <input required type="number" min="0" class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.pricing_page_views} onChange=${e => setForm({ ...form, pricing_page_views: e.target.value })} />
+                  </label>
+                  <label class="block font-medium" style=${{ color: 'var(--text)' }}>Days since active (simulated)
+                    <input required type="number" min="0" class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal" value=${form.last_active_days} onChange=${e => setForm({ ...form, last_active_days: e.target.value })} />
+                  </label>
+                </div>
+              </div>
+
+              <div>
+                <button type="submit" class="btn-primary rounded-xl px-5 py-2.5 text-sm font-semibold" disabled=${busy}>
+                  ${busy ? 'Scoring...' : 'Submit & score lead'}
+                </button>
+              </div>
+            </form>
+
+            ${liveRes && h`
+              <div class="surface-card rounded-2xl p-5 sm:p-6 space-y-4">
+                <div class="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 class="text-lg font-bold" style=${{ color: 'var(--text)' }}>${liveRes.full_name}</h2>
+                    <p class="text-xs" style=${{ color: 'var(--muted)' }}>${liveRes.job_title} · ${liveRes.company_name}</p>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <${TierBadge} tier=${liveRes.tier} score=${liveRes.score} />
+                    <span class="rounded-full px-2.5 py-0.5 text-xs font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                      ${liveRes.next_action}
+                    </span>
+                  </div>
+                </div>
+
+                <${ScoreBreakdown} lead=${liveRes} />
+
+                <div class="rounded-xl p-4 space-y-2 text-sm" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-semibold uppercase tracking-wider" style=${{ color: 'var(--muted)' }}>Generated follow-up draft</span>
+                    ${liveRes.draft_source && h`
+                      <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                        Source: ${liveRes.draft_source === 'ai' ? 'ai' : 'template'}
+                      </span>
+                    `}
+                  </div>
+                  <div class="font-semibold" style=${{ color: 'var(--text)' }}>${liveRes.generated_email_subject || 'Draft pending'}</div>
+                  <pre class="whitespace-pre-wrap font-sans text-sm leading-relaxed" style=${{ color: 'var(--muted)' }}>${liveRes.generated_email_body || ''}</pre>
+                </div>
+
+                <div class="flex flex-wrap gap-2.5">
+                  <button class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick=${() => setSel(liveRes)}>
+                    Open in review panel
+                  </button>
+                  <button class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium" onClick=${() => setTab('queue')}>
+                    View in queue
+                  </button>
+                </div>
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      return h`
+        <div class="min-h-screen flex flex-col">
+          <!-- Floating pill navbar -->
+          <header class="sticky top-4 z-30 px-4">
+            <nav aria-label="Dashboard navigation" class="pill-nav mx-auto max-w-4xl rounded-full px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+              <div class="flex flex-wrap items-center gap-1">
+                <a href="/" class="rounded-full px-3 py-1.5 text-sm font-semibold tracking-tight" style=${{ color: 'var(--text)' }}>
+                  CloseLine
+                </a>
+                ${navItems.map(item => {
+                  const active = tab === item.id;
+                  return h`
+                    <button
+                      key=${item.id}
+                      type="button"
+                      onClick=${() => setTab(item.id)}
+                      class="rounded-full px-3 py-1.5 text-sm font-medium inline-flex items-center gap-1.5 transition-colors"
+                      style=${active
+                        ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' }
+                        : { color: 'var(--muted)' }}
+                    >
+                      <span>${item.label}</span>
+                      ${item.badge !== undefined && h`
+                        <span class="rounded-full px-1.5 py-0.5 text-[11px] tabular-nums" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                          ${item.badge}
+                        </span>
+                      `}
+                    </button>
+                  `;
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick=${toggleTheme}
+                class="rounded-full p-2 inline-flex items-center justify-center transition-colors"
+                style=${{ color: 'var(--muted)' }}
+                aria-label="Toggle color theme"
+                aria-pressed=${String(theme === 'dark')}
+                title="Toggle color theme"
+              >
+                <${ThemeIcon} theme=${theme} />
+              </button>
+            </nav>
+          </header>
+
+          <main class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-12 space-y-6">
+            ${error && h`
+              <div role="alert" class="surface-card rounded-2xl px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-2">
+                <span style=${{ color: 'var(--text)' }}>${error}</span>
+                <button class="btn-secondary rounded-lg px-3 py-1 text-xs font-medium" onClick=${load}>Retry</button>
+              </div>
+            `}
+
+            ${statusMsg && h`
+              <div role="status" class="surface-card rounded-2xl px-4 py-2.5 text-sm flex items-center justify-between gap-2">
+                <span style=${{ color: 'var(--text)' }}>${statusMsg}</span>
+                <button class="text-xs underline" style=${{ color: 'var(--muted)' }} onClick=${() => setStatusMsg('')}>Dismiss</button>
+              </div>
+            `}
+
+            ${loading ? h`
+              <div class="surface-card rounded-2xl p-10 text-center text-sm" style=${{ color: 'var(--muted)' }}>
+                Loading leads...
+              </div>
+            ` : (
+              tab === 'queue' ? renderQueue() :
+              tab === 'all' ? renderAllLeads() :
+              tab === 'analytics' ? renderAnalytics() :
+              renderTryItLive()
+            )}
+          </main>
+
+          <footer class="max-w-6xl w-full mx-auto px-4 sm:px-6 pb-8 text-xs flex flex-wrap justify-between gap-2" style=${{ color: 'var(--muted)' }}>
+            <span>Local SQLite demo · Synthetic lead data</span>
+            <span>Email sending is simulated</span>
+          </footer>
+
+          ${sel && h`
+            <div class="fixed inset-0 z-40 flex justify-end backdrop-blur-sm" style=${{ backgroundColor: 'var(--backdrop)' }} onClick=${e => { if (e.target === e.currentTarget) setSel(null); }}>
+              <aside role="dialog" aria-modal="true" aria-label="Lead draft review" class="w-full sm:max-w-lg h-full flex flex-col overflow-hidden shadow-2xl border-l" style=${{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
+                <div class="shrink-0 flex items-center justify-between px-6 py-4 border-b" style=${{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
+                  <${TierBadge} tier=${sel.tier} score=${sel.score} />
+                  <button
+                    type="button"
+                    class="btn-secondary rounded-full px-3 py-1 text-xs font-medium"
+                    aria-label="Close lead panel"
+                    onClick=${() => setSel(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <div class="flex-1 overflow-y-auto p-6 space-y-5">
+                  <div class="space-y-1">
+                    <h2 class="text-2xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>${sel.full_name}</h2>
+                    <p class="text-sm" style=${{ color: 'var(--muted)' }}>${sel.job_title} at ${sel.company_name} · ${sel.email}</p>
+                    <div class="flex flex-wrap items-center gap-2 pt-2 text-xs">
+                      <span class="rounded-full px-2.5 py-0.5 font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                        Next: ${sel.next_action}
+                      </span>
+                      ${renderWaitCell(sel)}
+                    </div>
+                  </div>
+
+                  <${ScoreBreakdown} lead=${sel} />
+
+                  <div class="space-y-3">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-semibold uppercase tracking-wider" style=${{ color: 'var(--muted)' }}>Follow-up draft</span>
+                      ${sel.draft_source && h`
+                        <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                          Source: ${sel.draft_source === 'ai' ? 'ai' : 'template'}
+                        </span>
+                      `}
+                    </div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider" style=${{ color: 'var(--muted)' }}>
+                      Subject
+                      <input
+                        class="input-field mt-1.5 rounded-xl p-2.5 w-full text-sm font-normal"
+                        value=${sel.generated_email_subject || ''}
+                        onChange=${e => setSel({ ...sel, generated_email_subject: e.target.value })}
+                      />
+                    </label>
+                    <label class="block text-xs font-semibold uppercase tracking-wider" style=${{ color: 'var(--muted)' }}>
+                      Email draft
+                      <textarea
+                        rows="10"
+                        class="input-field mt-1.5 rounded-xl p-2.5 w-full text-sm font-normal"
+                        value=${sel.generated_email_body || ''}
+                        onChange=${e => setSel({ ...sel, generated_email_body: e.target.value })}
+                      ></textarea>
+                    </label>
+                    <p class="text-xs" style=${{ color: 'var(--muted)' }}>
+                      Simulated send: approving records status in SQLite without sending an actual email.
+                    </p>
+                  </div>
+
+                  <div class="flex flex-wrap gap-2.5 pt-1">
+                    <button
+                      class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
+                      disabled=${busy}
+                      onClick=${async () => {
+                        const d = await post(`/api/leads/${sel.id}/generate-followup`);
+                        if (d) setSel(d);
+                      }}
+                    >
+                      ${sel.generated_email_body ? 'Regenerate draft' : 'Generate draft'}
+                    </button>
+                    <button
+                      class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold"
+                      disabled=${busy || !sel.generated_email_body}
+                      onClick=${async () => {
+                        const d = await post(`/api/leads/${sel.id}/send-followup`, {
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            subject: sel.generated_email_subject,
+                            body: sel.generated_email_body
+                          })
+                        });
+                        if (d) {
+                          setSel(d);
+                          setStatusMsg(`Marked ${d.full_name} as sent (simulated).`);
+                        }
+                      }}
+                    >
+                      ${sel.status === 'sent' ? 'Sent (simulated)' : 'Approve and send (simulated)'}
+                    </button>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(h`<${App} />`);
+  </script>
+</body>
+</html>
