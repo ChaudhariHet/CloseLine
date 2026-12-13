@@ -204,6 +204,7 @@
     const { useState, useEffect, useMemo } = React;
 
     const TIER_RANK = { Hot: 0, Warm: 1, Cold: 2 };
+    const STAGES = ['New', 'Contacted', 'Qualified', 'Closed'];
     const STATUS_LABEL = {
       new: 'New',
       drafted: 'Draft ready',
@@ -323,7 +324,9 @@
 
       const [q, setQ] = useState('');
       const [tier, setTier] = useState('All');
+      const [stageFilter, setStageFilter] = useState('All');
       const [sel, setSel] = useState(null);
+      const [dueEdits, setDueEdits] = useState({});
 
       const [form, setForm] = useState({
         full_name: '',
@@ -382,21 +385,50 @@
         };
       }, [panelOpen]);
 
-      async function post(url, opts = {}) {
+      async function request(method, url, opts = {}) {
         setBusy(true);
         setError('');
         setStatusMsg('');
         try {
-          const r = await fetch(url, { method: 'POST', ...opts });
-          if (!r.ok) throw new Error('Request failed');
+          const r = await fetch(url, { method, ...opts });
+          if (!r.ok) {
+            let detail = 'Action failed. Check your input and server log.';
+            try {
+              const errJson = await r.json();
+              if (errJson && errJson.detail) detail = String(errJson.detail);
+            } catch (err) {}
+            throw new Error(detail);
+          }
           const d = await r.json();
           await load();
           return d;
         } catch (e) {
-          setError('Action failed. Check your input and server log.');
+          setError(e.message || 'Action failed. Check your input and server log.');
           return null;
         } finally {
           setBusy(false);
+        }
+      }
+
+      const post = (url, opts = {}) => request('POST', url, opts);
+
+      async function changeStage(leadId, nextStage) {
+        const d = await request('PATCH', `/api/leads/${leadId}/stage`, {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stage: nextStage })
+        });
+        if (d) {
+          if (sel && sel.id === leadId) setSel(d);
+          const stopped = nextStage === 'Qualified' || nextStage === 'Closed' ? ' Follow-up reminders stopped.' : '';
+          setStatusMsg(`Updated ${d.full_name} stage to ${d.stage}.${stopped}`);
+        }
+      }
+
+      async function makeDueNow(leadId) {
+        const d = await post(`/api/leads/${leadId}/make-due-now`);
+        if (d) {
+          if (sel && sel.id === leadId) setSel(d);
+          setStatusMsg(`${d.full_name} is now in Follow-ups due.`);
         }
       }
 
@@ -445,16 +477,30 @@
       const filteredQueue = useMemo(() => (
         unsentLeads.filter(l =>
           (tier === 'All' || l.tier === tier) &&
+          (stageFilter === 'All' || (l.stage || 'New') === stageFilter) &&
           (l.full_name + ' ' + l.company_name + ' ' + l.job_title).toLowerCase().includes(q.toLowerCase())
         )
-      ), [unsentLeads, tier, q]);
+      ), [unsentLeads, tier, stageFilter, q]);
 
       const filteredAll = useMemo(() => (
         leads.filter(l =>
           (tier === 'All' || l.tier === tier) &&
+          (stageFilter === 'All' || (l.stage || 'New') === stageFilter) &&
           (l.full_name + ' ' + l.company_name + ' ' + l.job_title).toLowerCase().includes(q.toLowerCase())
         )
-      ), [leads, tier, q]);
+      ), [leads, tier, stageFilter, q]);
+
+      const dueLeads = useMemo(() => (
+        leads
+          .filter(l => l.followup_due)
+          .sort((a, b) => Date.parse(a.followup_due_at || 0) - Date.parse(b.followup_due_at || 0))
+      ), [leads]);
+
+      const scheduledReminders = useMemo(() => (
+        leads
+          .filter(l => l.status === 'sent' && !l.second_sent_at && !l.followup_due && l.followup_due_at && (l.stage || 'New') !== 'Qualified' && (l.stage || 'New') !== 'Closed')
+          .sort((a, b) => Date.parse(a.followup_due_at || 0) - Date.parse(b.followup_due_at || 0))
+      ), [leads]);
 
       const over24hCount = useMemo(() => unsentLeads.filter(isOver24h).length, [unsentLeads]);
       const countTier = t => leads.filter(l => l.tier === t).length;
@@ -463,6 +509,7 @@
 
       const navItems = [
         { id: 'queue', label: 'Queue', badge: unsentLeads.length },
+        { id: 'due', label: 'Follow-ups due', badge: dueLeads.length },
         { id: 'all', label: 'All leads', badge: leads.length },
         { id: 'analytics', label: 'Analytics' },
         { id: 'live', label: 'Try it live' }

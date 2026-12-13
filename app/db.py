@@ -8,6 +8,13 @@ engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///closeline.db"), conn
 Session = sessionmaker(engine, expire_on_commit=False)
 Base = declarative_base()
 
+def _iso(dt):
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
 class Lead(Base):
     __tablename__ = "leads"
     id = Column(Integer, primary_key=True)
@@ -18,15 +25,28 @@ class Lead(Base):
     generated_email_subject, generated_email_body = Column(Text), Column(Text)
     draft_source = Column(String)
     status = Column(String, default="new")
+    stage = Column(String, default="New", nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    first_sent_at = Column(DateTime(timezone=True))
+    followup_due_at = Column(DateTime(timezone=True))
+    second_email_subject, second_email_body = Column(Text), Column(Text)
+    second_draft_source = Column(String)
+    second_sent_at = Column(DateTime(timezone=True))
 
     def dict(self):
         d = {c.name: getattr(self, c.name) for c in self.__table__.columns}
-        if self.created_at is not None:
-            dt = self.created_at
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            d["created_at"] = dt.isoformat()
+        for col in ("created_at", "first_sent_at", "followup_due_at", "second_sent_at"):
+            d[col] = _iso(getattr(self, col))
+        d["stage"] = self.stage or "New"
+        due_dt = self.followup_due_at
+        if due_dt is not None and due_dt.tzinfo is None:
+            due_dt = due_dt.replace(tzinfo=timezone.utc)
+        d["followup_due"] = bool(
+            due_dt is not None
+            and self.second_sent_at is None
+            and d["stage"] not in ("Qualified", "Closed")
+            and due_dt <= datetime.now(timezone.utc)
+        )
         b = score_breakdown(d)
         d["fit_score"] = b["fit_score"]
         d["intent_score"] = b["intent_score"]
