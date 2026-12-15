@@ -23,7 +23,7 @@ def is_production() -> bool:
 
 
 def get_session_secret() -> str:
-    val = os.getenv("SESSION_SECRET", "").strip()
+    val = os.getenv("SECRET_KEY", "").strip() or os.getenv("SESSION_SECRET", "").strip()
     return val or _EPHEMERAL_SECRET
 
 

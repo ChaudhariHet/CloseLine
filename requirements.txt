@@ -7,3 +7,4 @@ python-multipart
 pytest
 bcrypt
 itsdangerous
+psycopg[binary]

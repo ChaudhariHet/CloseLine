@@ -1,18 +1,24 @@
 # CloseLine
 
-Lead management, transparent rule-based lead scoring, automated follow-up drafting with human review, and real-time SQLite analytics — built with FastAPI, SQLite, and no-build React via CDN.
+Lead management, transparent rule-based lead scoring, automated follow-up drafting with human review, and real-time analytics — built with FastAPI, SQLite/PostgreSQL, and no-build React via CDN.
 
-## Setup & Run
+> **Demo / Synthetic Data / Simulated Email:** CloseLine is a demo application. Seeded leads are synthetic, **Try it live** behaviour signals are manually entered, and clicking **Approve and send (simulated)** only updates the database — **no real emails are ever sent**.
+
+## Setup & Run Locally (SQLite Default)
 
 ```bash
 pip install -r requirements.txt
 cp .env.example .env
+# Set SIGNUP_CODE and SECRET_KEY in .env
 # Optional: add GEMINI_API_KEY in .env (without a key, CloseLine uses built-in templates)
 uvicorn app.main:app --reload --env-file .env
 ```
 
 - Landing page: `http://localhost:8000/`
-- Dashboard: `http://localhost:8000/app`
+- Dashboard (requires signup/login with `SIGNUP_CODE`): `http://localhost:8000/app`
+- Health check: `http://localhost:8000/health`
+
+When `DATABASE_URL` is unset, CloseLine defaults to local SQLite (`sqlite:///closeline.db`).
 
 ### Run Automated Tests (No Real AI Calls)
 
@@ -20,7 +26,21 @@ uvicorn app.main:app --reload --env-file .env
 python -m pytest -v
 ```
 
-Tests run against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled / mocked `httpx` responses, covering scoring, score-gap calculation, ingest, email deduplication, CSV import, draft safety flags, stage updates, 3-day follow-up reminders, analytics, and demo reset.
+Tests run against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled / mocked `httpx` responses, covering scoring, score-gap calculation, invite-code auth, multi-user isolation, webhook `X-API-Key` auth, CSV/rate/daily-AI limits, draft safety flags, stage/reminder flows, analytics, `/health`, and PostgreSQL URL normalization.
+
+## Deploy on Render (PostgreSQL)
+
+This repository includes a `Dockerfile` and `render.yaml` Blueprint for Render:
+
+1. Push the `production` branch to GitHub (make sure `.env` and `*.db` are **not** committed).
+2. In the Render dashboard, select **New + → Blueprint** and connect your repository.
+3. `render.yaml` provisions a PostgreSQL database (`closeline-db`) and a Docker web service (`closeline`) with health checks on `/health`.
+4. Set the remaining secret environment variables in Render when prompted:
+   - `SECRET_KEY` — long random string used to sign `HttpOnly` session cookies (`Secure` and `SameSite=Lax` when `ENV=production`)
+   - `SIGNUP_CODE` — invite code required on `/api/auth/signup`
+   - `GEMINI_API_KEY` — optional Gemini API key (without it, built-in templates are used)
+   - `GEMINI_MODEL` — optional model ID (defaults to `gemini-3.5-flash-lite`)
+   - `DATABASE_URL` — wired automatically from `closeline-db` (`postgres://` and `postgresql://` prefixes are normalized to `postgresql+psycopg://`)
 
 ## Architecture
 
@@ -28,19 +48,19 @@ Tests run against an isolated temporary SQLite database with `GEMINI_API_KEY` di
 +---------------------------------------------------------------+
 |  Browser (No-build CDN React 18 + htm + Tailwind CSS)         |
 |  - /     static/landing.html  (Landing + Example Hot lead)    |
-|  - /app  static/index.html    (Queue, Follow-ups due,         |
+|  - /app  static/index.html    (Auth, Queue, Follow-ups due,   |
 |                                All leads, Analytics,          |
 |                                Try it live, Lead panel)       |
 +-------------------------------+-------------------------------+
-                                | HTTP / JSON (/api/*)
+                                | HTTP / JSON (/api/*, /health)
                                 v
 +---------------------------------------------------------------+
-|  FastAPI Backend (app/main.py)                                |
-|  - Ingest, CSV upload, email deduplication, stage updates     |
-|  - Background auto-draft for Hot leads (guarded against       |
-|    duplicate concurrent calls)                                |
-|  - 3-day follow-up reminders, Demo: make due now, Demo reset  |
-|  - Real SQLite analytics (/api/analytics)                     |
+|  FastAPI Backend (app/main.py, app/security.py)               |
+|  - Invite-code signup, bcrypt passwords, signed HttpOnly      |
+|    session cookies, and per-user X-API-Key webhooks           |
+|  - Owner-isolated leads, analytics, reminders, & demo reset   |
+|  - Sliding-window rate limits, CSV/field caps, security hdrs  |
+|  - Lifespan schema initialization & /health check             |
 +---------------+-------------------------------+---------------+
                 |                               |
                 v                               v
@@ -48,17 +68,18 @@ Tests run against an isolated temporary SQLite database with `GEMINI_API_KEY` di
 |  app/scoring.py               |  |  app/followup.py           |
 |  - Fit (0-40) + Intent (0-60) |  |  - Gemini API drafting     |
 |  - Hot (75+), Warm (45-74),   |  |    with template fallback  |
-|    Cold (<45)                 |  |  - Rate-limit / error logs |
-|  - Next action & score gap    |  |    (API key redacted)      |
+|    Cold (<45)                 |  |  - Safe error logging      |
+|  - Next action & score gap    |  |    (no secrets/bodies)     |
 |    ("What would raise score") |  |  - Draft safety checks     |
 +---------------+---------------+  +----------------------------+
                 |                               |
                 +---------------+---------------+
                                 v
 +---------------------------------------------------------------+
-|  SQLite Database via SQLAlchemy (app/db.py -> closeline.db)   |
-|  - leads table: profile, scores, stage, first & second        |
-|    drafts, draft source, reminder due dates, activity log     |
+|  Database via SQLAlchemy (app/db.py)                          |
+|  - PostgreSQL (via psycopg) when DATABASE_URL is set          |
+|  - SQLite (closeline.db) as local default                     |
+|  - users & owner-scoped leads tables                          |
 +---------------------------------------------------------------+
 ```
 
@@ -73,15 +94,14 @@ Tests run against an isolated temporary SQLite database with `GEMINI_API_KEY` di
 
 ## What Is Simulated
 
-- **Email sending**: Clicking **Approve and send (simulated)** or **Approve and send 2nd email (simulated)** records approval, timestamps, and stage/reminder transitions in SQLite — no real email is sent.
-- **Seed lead data**: On first startup (or via **Reset demo data**), CloseLine seeds 25 synthetic leads with varied capture times across the last 48 hours.
-- **Try it live behaviour fields**: Website visits, pricing page views, and days since active are manually entered simulated signals so you can test scoring live.
+- **Email sending**: Clicking **Approve and send (simulated)** or **Approve and send 2nd email (simulated)** records approval, timestamps, and stage/reminder transitions in the database — no real email leaves the system.
+- **Seed lead data**: Each newly registered user receives 25 synthetic leads (and can reset only their own workspace via **Reset demo data**).
+- **Try it live behaviour fields**: Website visits, pricing page views, and days since active are manually entered simulated signals for testing scoring.
 - **Demo: make due now**: Moves a scheduled 3-day follow-up reminder to due immediately so the second-email flow can be demonstrated without waiting 3 days.
 
 ## Limitations
 
-- **Local single-user demo**: No authentication, authorization, or multi-tenant isolation.
-- **Database**: Uses a single local SQLite file (`closeline.db`) and an in-process lock to guard concurrent Hot-lead drafting (suited for single-process runs).
-- **Draft safety checks**: Regex heuristics flag monetary figures, percentages, and replied/opened claims for human review, but cannot catch every possible hallucination; human approval before sending is still required.
+- **Single-process in-memory rate limits & draft lock**: Sliding-window rate limiting and concurrent Hot-lead draft guards live in process memory and assume a single web worker/instance.
+- **Draft safety checks**: Regex heuristics flag monetary figures, percentages, and replied/opened claims for human review, but cannot catch every possible hallucination; human review before approval is required.
 - **CDN dependencies**: The frontend loads React, htm, and Tailwind CSS from public CDNs and requires internet access in the browser.
-- **AI quota / fallback**: When `GEMINI_API_KEY` is unset or Gemini returns a rate-limit/API error, CloseLine falls back to deterministic templates and labels each draft's source (`ai` or `template`).
+- **AI quota / fallback**: When `GEMINI_API_KEY` is unset, the per-user daily cap (`DAILY_AI_DRAFT_LIMIT`) is reached, or Gemini returns an error, CloseLine falls back to deterministic templates and labels each draft's source (`ai` or `template`).

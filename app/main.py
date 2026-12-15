@@ -1,11 +1,12 @@
 import csv, hmac, io, os, random, statistics, threading, uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, text
-from .db import Base, engine, Session, Lead, User, _iso
+from .db import Base, engine, init_db, Session, Lead, User, _iso
 from .scoring import score_lead, next_action
 from .followup import generate, generate_second
 from .security import (
@@ -62,7 +63,13 @@ class LoginIn(BaseModel):
     password: str = Field(min_length=1, max_length=72)
 
 
-app = FastAPI(title="CloseLine")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="CloseLine", lifespan=lifespan)
 
 _draft_lock = threading.Lock()
 _drafting_ids = set()
@@ -264,26 +271,7 @@ def find(s, lead_id: int, owner_id: int):
     return lead
 
 
-MIGRATIONS = {
-    "owner_id": "INTEGER",
-    "draft_source": "VARCHAR",
-    "stage": "VARCHAR DEFAULT 'New'",
-    "first_sent_at": "DATETIME",
-    "followup_due_at": "DATETIME",
-    "second_email_subject": "TEXT",
-    "second_email_body": "TEXT",
-    "second_draft_source": "VARCHAR",
-    "second_sent_at": "DATETIME",
-    "activities": "JSON",
-}
-
-Base.metadata.create_all(engine)
-with engine.begin() as conn:
-    cols = {row[1] for row in conn.execute(text("PRAGMA table_info(leads)"))}
-    for col, col_type in MIGRATIONS.items():
-        if col not in cols:
-            conn.execute(text(f"ALTER TABLE leads ADD COLUMN {col} {col_type}"))
-    conn.execute(text("UPDATE leads SET stage = 'New' WHERE stage IS NULL"))
+init_db()
 
 
 def seed_demo_leads(owner_id: int):
@@ -294,6 +282,16 @@ def seed_demo_leads(owner_id: int):
         created_at = now - timedelta(seconds=random.randint(60, 48 * 3600 - 60))
         save(lead_item, owner_id=owner_id, created_at=created_at)
     random.seed()
+
+
+@app.get("/health")
+def health():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ok", "database": engine.dialect.name}
+    except Exception:
+        raise HTTPException(503, "Database unavailable")
 
 
 @app.get("/")

@@ -536,6 +536,37 @@ class TestMultiUserSecurityAndLimits(_IsolatedAppTestCase):
         self.assertIn("camera=()", r.headers.get("Permissions-Policy", ""))
         c.close()
 
+    def test_health_endpoint_secret_key_idempotent_init_and_db_urls(self):
+        self.assertEqual(self.db_mod.normalize_database_url(None), "sqlite:///closeline.db")
+        self.assertEqual(self.db_mod.normalize_database_url("   "), "sqlite:///closeline.db")
+        self.assertEqual(self.db_mod.normalize_database_url("sqlite:///local.db"), "sqlite:///local.db")
+        self.assertEqual(
+            self.db_mod.normalize_database_url("postgres://u:p@host:5432/db"),
+            "postgresql+psycopg://u:p@host:5432/db",
+        )
+        self.assertEqual(
+            self.db_mod.normalize_database_url("postgresql://u:p@host:5432/db"),
+            "postgresql+psycopg://u:p@host:5432/db",
+        )
+        self.assertEqual(
+            self.db_mod.normalize_database_url("postgresql+psycopg://u:p@host:5432/db"),
+            "postgresql+psycopg://u:p@host:5432/db",
+        )
+
+        # init_db is safe to call repeatedly on startup
+        self.db_mod.init_db(self.db_mod.engine)
+        self.db_mod.init_db(self.db_mod.engine)
+
+        # SECRET_KEY works for signing sessions
+        with patch.dict(os.environ, {"SECRET_KEY": "render-secret-key", "SESSION_SECRET": ""}):
+            tok = self.security_mod.sign_session(99)
+            self.assertEqual(self.security_mod.verify_session(tok), 99)
+
+        with self._new_client() as c:
+            r = c.get("/health")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json(), {"status": "ok", "database": "sqlite"})
+
 
 if __name__ == "__main__":
     unittest.main()
