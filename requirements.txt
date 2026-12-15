@@ -5,3 +5,5 @@ pydantic
 httpx
 python-multipart
 pytest
+bcrypt
+itsdangerous

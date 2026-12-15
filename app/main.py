@@ -1,37 +1,132 @@
-import csv, io, random, statistics, threading, uuid
+import csv, hmac, io, os, random, statistics, threading, uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal
-from fastapi import FastAPI, BackgroundTasks, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, text
-from .db import Base, engine, Session, Lead, _iso
+from .db import Base, engine, Session, Lead, User, _iso
 from .scoring import score_lead, next_action
 from .followup import generate, generate_second
+from .security import (
+    COOKIE_NAME,
+    SESSION_MAX_AGE,
+    client_ip,
+    env_int,
+    generate_api_key,
+    hash_api_key,
+    hash_password,
+    is_production,
+    rate_limiter,
+    sign_session,
+    verify_invite_code,
+    verify_password,
+    verify_session,
+)
+
+MAX_CSV_BYTES = 1024 * 1024
+MAX_CSV_ROWS = 500
+EMAIL_PATTERN = r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
+
 
 class LeadIn(BaseModel):
-    full_name: str = Field(min_length=1, pattern=r"\S")
-    email: str = Field(pattern=r"^\S+@\S+\.\S+$")
-    company_name: str
-    company_size: int = Field(ge=1)
-    industry: str
-    job_title: str
-    lead_source: str = "web"
-    website_visits: int = Field(0, ge=0)
-    pricing_page_views: int = Field(0, ge=0)
-    last_active_days: int = Field(0, ge=0)
+    full_name: str = Field(min_length=1, max_length=120, pattern=r"\S")
+    email: str = Field(max_length=254, pattern=EMAIL_PATTERN)
+    company_name: str = Field(min_length=1, max_length=120, pattern=r"\S")
+    company_size: int = Field(ge=1, le=10_000_000)
+    industry: str = Field(min_length=1, max_length=80, pattern=r"\S")
+    job_title: str = Field(min_length=1, max_length=120, pattern=r"\S")
+    lead_source: str = Field("web", min_length=1, max_length=60)
+    website_visits: int = Field(0, ge=0, le=100_000)
+    pricing_page_views: int = Field(0, ge=0, le=100_000)
+    last_active_days: int = Field(0, ge=0, le=36_500)
+
 
 class Draft(BaseModel):
-    subject: str
-    body: str
+    subject: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=10_000)
+
 
 class StageUpdate(BaseModel):
     stage: Literal["New", "Contacted", "Qualified", "Closed"]
+
+
+class SignupIn(BaseModel):
+    email: str = Field(max_length=254, pattern=EMAIL_PATTERN)
+    password: str = Field(min_length=8, max_length=72)
+    invite_code: str = Field(min_length=1, max_length=128)
+
+
+class LoginIn(BaseModel):
+    email: str = Field(max_length=254, pattern=EMAIL_PATTERN)
+    password: str = Field(min_length=1, max_length=72)
+
 
 app = FastAPI(title="CloseLine")
 
 _draft_lock = threading.Lock()
 _drafting_ids = set()
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+    if is_production():
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+
+def _set_session_cookie(response: Response, user_id: int) -> None:
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=sign_session(user_id),
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        secure=is_production(),
+        samesite="lax",
+        path="/",
+    )
+
+
+def require_user(request: Request) -> User:
+    token = request.cookies.get(COOKIE_NAME)
+    uid = verify_session(token or "")
+    if uid is None:
+        raise HTTPException(401, "Authentication required.")
+    with Session() as s:
+        user = s.get(User, uid)
+        if not user:
+            raise HTTPException(401, "Authentication required.")
+        return user
+
+
+def require_webhook_user(
+    request: Request,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> User:
+    if not x_api_key or not x_api_key.strip():
+        raise HTTPException(401, "Missing X-API-Key header.")
+    candidate_hash = hash_api_key(x_api_key.strip())
+    with Session() as s:
+        user = s.query(User).filter(User.api_key_hash == candidate_hash).first()
+        if not user or not user.api_key_hash or not hmac.compare_digest(user.api_key_hash, candidate_hash):
+            raise HTTPException(401, "Invalid API key.")
+        return user
+
 
 def sample(suffix=None):
     first = random.choice("Aarav Diya Kabir Meera Rohan Isha Vivaan Anaya".split())
@@ -52,14 +147,34 @@ def sample(suffix=None):
         last_active_days=random.randint(0, 45),
     )
 
+
 def add_activity(lead, event, detail, at=None):
     ts = _iso(at or datetime.now(timezone.utc))
     items = list(lead.activities or [])
     items.append({"event": event, "detail": detail, "at": ts})
     lead.activities = items
 
-def apply_draft(lead):
-    d = generate(lead.dict())
+
+def consume_ai_quota(s, owner_id: int) -> tuple[bool, str | None]:
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        return False, None
+    limit = env_int("DAILY_AI_DRAFT_LIMIT", 20)
+    user = s.get(User, owner_id)
+    if not user:
+        return False, None
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if user.ai_drafts_date != today:
+        user.ai_drafts_date = today
+        user.ai_drafts_today = 0
+    if user.ai_drafts_today >= limit:
+        return False, f"Daily AI draft limit ({limit}/day) reached — used built-in template instead."
+    user.ai_drafts_today += 1
+    return True, None
+
+
+def apply_draft(s, lead):
+    allow_ai, limit_notice = consume_ai_quota(s, lead.owner_id)
+    d = generate(lead.dict(), allow_ai=allow_ai, limit_notice=limit_notice)
     lead.generated_email_subject = d["subject_line"]
     lead.generated_email_body = d["email_body"]
     lead.draft_source = d["source"]
@@ -67,22 +182,24 @@ def apply_draft(lead):
     add_activity(lead, "Drafted", f"First draft prepared ({d['source']})")
     return d.get("notice")
 
-def draft_task(lead_id):
+
+def draft_task(lead_id: int, owner_id: int):
     with _draft_lock:
         if lead_id in _drafting_ids:
             return
         _drafting_ids.add(lead_id)
     try:
         with Session() as s:
-            lead = s.get(Lead, lead_id)
+            lead = s.query(Lead).filter(Lead.id == lead_id, Lead.owner_id == owner_id).first()
             if lead and lead.status == "new" and not lead.generated_email_body:
-                apply_draft(lead)
+                apply_draft(s, lead)
                 s.commit()
     finally:
         with _draft_lock:
             _drafting_ids.discard(lead_id)
 
-def save(item, tasks=None, created_at=None, draft_now=False):
+
+def save(item, owner_id: int, tasks=None, created_at=None, draft_now=False):
     data = item.model_dump()
     data["email"] = data["email"].strip().lower()
     data["full_name"] = data["full_name"].strip()
@@ -91,7 +208,11 @@ def save(item, tasks=None, created_at=None, draft_now=False):
     notice = None
     is_duplicate = False
     with Session() as s:
-        existing = s.query(Lead).filter(func.lower(Lead.email) == data["email"]).first()
+        existing = (
+            s.query(Lead)
+            .filter(Lead.owner_id == owner_id, func.lower(Lead.email) == data["email"])
+            .first()
+        )
         if existing:
             is_duplicate = True
             for k, v in data.items():
@@ -106,6 +227,7 @@ def save(item, tasks=None, created_at=None, draft_now=False):
             ts = created_at or datetime.now(timezone.utc)
             lead = Lead(
                 **data,
+                owner_id=owner_id,
                 score=score,
                 tier=tier,
                 score_reasons=reasons,
@@ -121,26 +243,29 @@ def save(item, tasks=None, created_at=None, draft_now=False):
             with _draft_lock:
                 _drafting_ids.add(lead.id)
             try:
-                notice = apply_draft(lead)
+                notice = apply_draft(s, lead)
             finally:
                 with _draft_lock:
                     _drafting_ids.discard(lead.id)
         s.commit()
         out = lead.dict()
     if tasks and not draft_now and tier == "Hot" and out["status"] == "new" and not out["generated_email_body"]:
-        tasks.add_task(draft_task, out["id"])
+        tasks.add_task(draft_task, out["id"], owner_id)
     out["duplicate"] = is_duplicate
     if notice:
         out["draft_notice"] = notice
     return out
 
-def find(s, lead_id):
-    lead = s.get(Lead, lead_id)
+
+def find(s, lead_id: int, owner_id: int):
+    lead = s.query(Lead).filter(Lead.id == lead_id, Lead.owner_id == owner_id).first()
     if not lead:
         raise HTTPException(404, "Lead not found")
     return lead
 
+
 MIGRATIONS = {
+    "owner_id": "INTEGER",
     "draft_source": "VARCHAR",
     "stage": "VARCHAR DEFAULT 'New'",
     "first_sent_at": "DATETIME",
@@ -159,38 +284,103 @@ with engine.begin() as conn:
         if col not in cols:
             conn.execute(text(f"ALTER TABLE leads ADD COLUMN {col} {col_type}"))
     conn.execute(text("UPDATE leads SET stage = 'New' WHERE stage IS NULL"))
-def seed_demo_leads():
+
+
+def seed_demo_leads(owner_id: int):
     random.seed(7)
     now = datetime.now(timezone.utc)
     for i in range(1, 26):
-        lead_item = sample(suffix=i)
+        lead_item = sample(suffix=f"{owner_id}-{i}")
         created_at = now - timedelta(seconds=random.randint(60, 48 * 3600 - 60))
-        save(lead_item, created_at=created_at)
+        save(lead_item, owner_id=owner_id, created_at=created_at)
     random.seed()
 
-with Session() as s:
-    empty = not s.query(Lead).first()
-if empty:
-    seed_demo_leads()
 
 @app.get("/")
 def landing():
     return FileResponse("static/landing.html")
 
+
 @app.get("/app")
 def dashboard():
     return FileResponse("static/index.html")
 
-@app.get("/api/leads")
-def leads():
+
+@app.post("/api/auth/signup")
+def signup(body: SignupIn, request: Request, response: Response):
+    rate_limiter.check("signup", client_ip(request), env_int("RATE_LIMIT_SIGNUP", 5))
+    if not verify_invite_code(body.invite_code):
+        raise HTTPException(403, "Invalid invite code.")
+    email = body.email.strip().lower()
+    raw_key, key_hash, key_prefix = generate_api_key()
     with Session() as s:
-        return [l.dict() for l in s.query(Lead).order_by(Lead.score.desc())]
+        if s.query(User).filter(func.lower(User.email) == email).first():
+            raise HTTPException(409, "An account with this email already exists.")
+        user = User(
+            email=email,
+            password_hash=hash_password(body.password),
+            api_key_hash=key_hash,
+            api_key_prefix=key_prefix,
+        )
+        s.add(user)
+        s.commit()
+        user_id = user.id
+        user_out = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20))
+    seed_demo_leads(owner_id=user_id)
+    _set_session_cookie(response, user_id)
+    return {"user": user_out, "api_key": raw_key}
+
+
+@app.post("/api/auth/login")
+def login(body: LoginIn, request: Request, response: Response):
+    rate_limiter.check("login", client_ip(request), env_int("RATE_LIMIT_LOGIN", 10))
+    email = body.email.strip().lower()
+    with Session() as s:
+        user = s.query(User).filter(func.lower(User.email) == email).first()
+        if not user or not verify_password(body.password, user.password_hash):
+            raise HTTPException(401, "Invalid email or password.")
+        user_id = user.id
+        user_out = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20))
+    _set_session_cookie(response, user_id)
+    return {"user": user_out}
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(key=COOKIE_NAME, path="/", samesite="lax", secure=is_production(), httponly=True)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user: User = Depends(require_user)):
+    return {"user": user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20))}
+
+
+@app.post("/api/auth/api-key/rotate")
+def rotate_api_key(request: Request, user: User = Depends(require_user)):
+    rate_limiter.check("rotate_key", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_LOGIN", 10))
+    raw_key, key_hash, key_prefix = generate_api_key()
+    with Session() as s:
+        db_user = s.get(User, user.id)
+        if not db_user:
+            raise HTTPException(401, "Authentication required.")
+        db_user.api_key_hash = key_hash
+        db_user.api_key_prefix = key_prefix
+        s.commit()
+    return {"api_key": raw_key, "api_key_prefix": key_prefix}
+
+
+@app.get("/api/leads")
+def leads(user: User = Depends(require_user)):
+    with Session() as s:
+        return [l.dict() for l in s.query(Lead).filter(Lead.owner_id == user.id).order_by(Lead.score.desc())]
+
 
 @app.get("/api/analytics")
-def analytics():
+def analytics(user: User = Depends(require_user)):
     now = datetime.now(timezone.utc)
     with Session() as s:
-        rows = s.query(Lead).all()
+        rows = s.query(Lead).filter(Lead.owner_id == user.id).all()
     total = len(rows)
     by_tier = {"Hot": 0, "Warm": 0, "Cold": 0}
     by_stage = {"New": 0, "Contacted": 0, "Qualified": 0, "Closed": 0}
@@ -245,18 +435,52 @@ def analytics():
         "by_source": sorted_sources,
     }
 
+
 @app.post("/api/leads/ingest")
-def ingest(item: LeadIn, tasks: BackgroundTasks, draft_now: bool = False):
-    return save(item, tasks, draft_now=draft_now)
+def ingest(
+    item: LeadIn,
+    tasks: BackgroundTasks,
+    request: Request,
+    draft_now: bool = False,
+    user: User = Depends(require_webhook_user),
+):
+    rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
+    if draft_now:
+        rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
+    return save(item, owner_id=user.id, tasks=tasks, draft_now=draft_now)
+
+
+@app.post("/api/leads/try-live")
+def try_live(
+    item: LeadIn,
+    tasks: BackgroundTasks,
+    request: Request,
+    draft_now: bool = True,
+    user: User = Depends(require_user),
+):
+    rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
+    if draft_now:
+        rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
+    return save(item, owner_id=user.id, tasks=tasks, draft_now=draft_now)
+
 
 @app.post("/api/leads/sample")
-def add_sample(tasks: BackgroundTasks):
-    return save(sample(), tasks)
+def add_sample(tasks: BackgroundTasks, request: Request, user: User = Depends(require_user)):
+    rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
+    return save(sample(), owner_id=user.id, tasks=tasks)
+
 
 @app.post("/api/leads/upload-csv")
-def upload(file: UploadFile, tasks: BackgroundTasks):
+def upload(file: UploadFile, tasks: BackgroundTasks, request: Request, user: User = Depends(require_user)):
+    rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
+    raw = file.file.read(MAX_CSV_BYTES + 1)
+    if len(raw) > MAX_CSV_BYTES:
+        raise HTTPException(413, "CSV file exceeds 1 MB limit.")
+    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig", "replace"))))
+    if len(rows) > MAX_CSV_ROWS:
+        raise HTTPException(400, f"CSV exceeds {MAX_CSV_ROWS} rows limit.")
     added, updated, skipped = 0, 0, []
-    for n, row in enumerate(csv.DictReader(io.StringIO(file.file.read().decode("utf-8-sig", "replace"))), 2):
+    for n, row in enumerate(rows, 2):
         try:
             clean = {k: v for k, v in row.items() if k and v}
             clean.setdefault("lead_source", "csv")
@@ -264,23 +488,25 @@ def upload(file: UploadFile, tasks: BackgroundTasks):
         except ValueError:
             skipped.append(n)
             continue
-        res = save(item, tasks)
+        res = save(item, owner_id=user.id, tasks=tasks)
         if res.get("duplicate"):
             updated += 1
         else:
             added += 1
     return {"added": added, "updated": updated, "skipped_rows": skipped}
 
+
 @app.post("/api/leads/{lead_id}/generate-followup")
-def regenerate(lead_id: int):
+def regenerate(lead_id: int, request: Request, user: User = Depends(require_user)):
+    rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
     with _draft_lock:
         if lead_id in _drafting_ids:
             raise HTTPException(409, "A draft is already being generated for this lead.")
         _drafting_ids.add(lead_id)
     try:
         with Session() as s:
-            lead = find(s, lead_id)
-            notice = apply_draft(lead)
+            lead = find(s, lead_id, user.id)
+            notice = apply_draft(s, lead)
             s.commit()
             out = lead.dict()
             if notice:
@@ -290,11 +516,12 @@ def regenerate(lead_id: int):
         with _draft_lock:
             _drafting_ids.discard(lead_id)
 
+
 @app.post("/api/leads/{lead_id}/send-followup")
-def send(lead_id: int, draft: Draft):
+def send(lead_id: int, draft: Draft, user: User = Depends(require_user)):
     """Simulated send: records approval, no email leaves the system."""
     with Session() as s:
-        lead = find(s, lead_id)
+        lead = find(s, lead_id, user.id)
         now = datetime.now(timezone.utc)
         lead.generated_email_subject = draft.subject
         lead.generated_email_body = draft.body
@@ -314,10 +541,11 @@ def send(lead_id: int, draft: Draft):
         s.commit()
         return lead.dict()
 
+
 @app.patch("/api/leads/{lead_id}/stage")
-def update_stage(lead_id: int, body: StageUpdate):
+def update_stage(lead_id: int, body: StageUpdate, user: User = Depends(require_user)):
     with Session() as s:
-        lead = find(s, lead_id)
+        lead = find(s, lead_id, user.id)
         old_stage = lead.stage or "New"
         lead.stage = body.stage
         stopped = ""
@@ -330,11 +558,14 @@ def update_stage(lead_id: int, body: StageUpdate):
         s.commit()
         return lead.dict()
 
+
 @app.post("/api/leads/{lead_id}/generate-second-followup")
-def generate_second_draft(lead_id: int):
+def generate_second_draft(lead_id: int, request: Request, user: User = Depends(require_user)):
+    rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
     with Session() as s:
-        lead = find(s, lead_id)
-        d = generate_second(lead.dict())
+        lead = find(s, lead_id, user.id)
+        allow_ai, limit_notice = consume_ai_quota(s, user.id)
+        d = generate_second(lead.dict(), allow_ai=allow_ai, limit_notice=limit_notice)
         lead.second_email_subject = d["subject_line"]
         lead.second_email_body = d["email_body"]
         lead.second_draft_source = d["source"]
@@ -345,11 +576,12 @@ def generate_second_draft(lead_id: int):
             out["draft_notice"] = d["notice"]
         return out
 
+
 @app.post("/api/leads/{lead_id}/send-second-followup")
-def send_second(lead_id: int, draft: Draft):
+def send_second(lead_id: int, draft: Draft, user: User = Depends(require_user)):
     """Simulated second send: records approval, no email leaves the system."""
     with Session() as s:
-        lead = find(s, lead_id)
+        lead = find(s, lead_id, user.id)
         now = datetime.now(timezone.utc)
         lead.second_email_subject = draft.subject
         lead.second_email_body = draft.body
@@ -359,11 +591,12 @@ def send_second(lead_id: int, draft: Draft):
         s.commit()
         return lead.dict()
 
+
 @app.post("/api/leads/{lead_id}/make-due-now")
-def make_due_now(lead_id: int):
+def make_due_now(lead_id: int, user: User = Depends(require_user)):
     """Demo helper: sets the follow-up due date to now so reminders can be shown without waiting 3 days."""
     with Session() as s:
-        lead = find(s, lead_id)
+        lead = find(s, lead_id, user.id)
         if lead.status != "sent":
             raise HTTPException(400, "Send the first follow-up (simulated) before making a reminder due.")
         if (lead.stage or "New") in ("Qualified", "Closed"):
@@ -376,13 +609,14 @@ def make_due_now(lead_id: int):
         s.commit()
         return lead.dict()
 
+
 @app.post("/api/demo/reset")
-def reset_demo():
-    """Clears leads and re-seeds the 25 synthetic demo leads."""
+def reset_demo(user: User = Depends(require_user)):
+    """Clears only the logged-in user's leads and re-seeds 25 synthetic demo leads for them."""
     with Session() as s:
-        s.query(Lead).delete()
+        s.query(Lead).filter(Lead.owner_id == user.id).delete()
         s.commit()
-    seed_demo_leads()
+    seed_demo_leads(owner_id=user.id)
     with Session() as s:
-        count = s.query(Lead).count()
+        count = s.query(Lead).filter(Lead.owner_id == user.id).count()
     return {"reset": True, "count": count}
