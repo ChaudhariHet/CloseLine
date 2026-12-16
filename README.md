@@ -1,107 +1,175 @@
 # CloseLine
 
-Lead management, transparent rule-based lead scoring, automated follow-up drafting with human review, and real-time analytics — built with FastAPI, SQLite/PostgreSQL, and no-build React via CDN.
+Know who to contact first, and what to say.
 
-> **Demo / Synthetic Data / Simulated Email:** CloseLine is a demo application. Seeded leads are synthetic, **Try it live** behaviour signals are manually entered, and clicking **Approve and send (simulated)** only updates the database — **no real emails are ever sent**.
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-121212)
+![FastAPI](https://img.shields.io/badge/FastAPI-Backend-121212)
+![SQLite and PostgreSQL](https://img.shields.io/badge/Database-SQLite%20%7C%20PostgreSQL-121212)
 
-## Setup & Run Locally (SQLite Default)
+## The Problem and What CloseLine Does
 
-```bash
+Sales and founder-led teams often receive new inbound inquiries from web forms, demos, and CSV exports in a flat chronological inbox. High-fit, high-intent buyers wait behind low-priority contacts, and writing individualized first replies takes time.
+
+CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (Fit out of 40 and Intent out of 60), orders unsent leads in a **Contact now** queue with Hot leads and longest-waiting leads first, drafts first and second follow-up emails via Gemini with template fallback, checks drafts for risky claims, and requires human approval before recording a simulated send.
+
+## Screenshots
+
+![CloseLine Contact now queue in dark mode](docs/screenshots/queue.png)
+*Contact now queue showing 24 unsent leads ordered Hot-first then longest waiting, with 14 leads waiting over 24 hours highlighted in red, top scoring reasons, next actions, and Review draft controls.*
+
+![CloseLine Analytics view in dark mode](docs/screenshots/analytics.png)
+*Analytics dashboard computed from database records, displaying total leads, queue counts, waiting > 24h count, median time from capture to first approved email, and breakdowns by tier, stage, and source.*
+
+## Features
+
+- **Contact now queue**: Lists unsent leads sorted by tier (`Hot`, `Warm`, `Cold`) and then longest waiting (`created_at` ascending), highlighting unsent leads waiting over 24 hours.
+- **Fit and Intent breakdown**: Displays Firmographic Fit (out of 40) and Behavioural Intent (out of 60) as separate bars with point-by-point scoring reasons, plus **What would raise this score** guidance for Warm and Cold leads.
+- **Rule-based next actions**: Assigns `Call today` (Hot), `Send industry example` (Warm), or `Add to nurture list` (Cold).
+- **Follow-up drafting and safety review**: Generates first replies and 3-day second follow-ups via Google Gemini with automatic fallback to built-in templates, labels each draft's source (`ai` or `template`), and flags monetary figures, percentages, or replied/opened claims for human review.
+- **3-day follow-up reminders**: Schedules a second follow-up 3 days after a simulated first send, exposes a **Follow-ups due** queue, stops reminders automatically when a lead moves to `Qualified` or `Closed`, and includes a **Demo: make due now** trigger.
+- **Lead stages and activity timeline**: Tracks `New`, `Contacted`, `Qualified`, and `Closed` stages (editable in the panel and filterable in lists) alongside a persisted per-lead activity timeline.
+- **Real database analytics**: Calculates counts by tier, stage, and source, waiting > 24h count, due reminders, and median capture-to-first-approved duration directly from SQLite or PostgreSQL.
+- **Multi-user isolation and webhook ingestion**: Supports invite-code signup (`SIGNUP_CODE`), `bcrypt` password hashing, signed `HttpOnly` session cookies (`SECRET_KEY` / `SESSION_SECRET`), per-user `X-API-Key` webhook ingestion with key rotation, email deduplication per owner, CSV upload (up to 1 MB / 500 rows), **Try it live** testing, **Reset demo data** per account, sliding-window rate limits, daily AI draft caps, and dark/light themes.
+
+## How Scoring Works
+
+Scoring in [app/scoring.py](app/scoring.py) is deterministic and rule-based, not machine learning.
+
+| Category | Signal | Condition | Points | Max |
+| --- | --- | --- | --- | --- |
+| Fit (40) | Company size | 1,000+ / 200–999 / 50–199 / 1–49 employees | 15 / 12 / 8 / 3 | 15 |
+| Fit (40) | Target industry | `SaaS`, `FinTech`, `Manufacturing`, `Healthcare`, or `Retail` | 10 | 10 |
+| Fit (40) | Role seniority | Decision-maker (`vp`, `director`, `founder`, `head`, `chief`, `ceo`, `cto`, `cmo`) / `manager` | 15 / 8 | 15 |
+| Intent (60) | Pricing page views | 10 points per view | 0–30 | 30 |
+| Intent (60) | Website visits | 1 point per visit | 0–15 | 15 |
+| Intent (60) | Recency | Active within 7 days / 8–30 days / > 30 days | 15 / 7 / 0 | 15 |
+
+| Tier | Total Score | Next Action |
+| --- | --- | --- |
+| Hot | 75–100 | `Call today` |
+| Warm | 45–74 | `Send industry example` |
+| Cold | 0–44 | `Add to nurture list` |
+
+## How Follow-Ups Work
+
+1. **First draft (`generate`)**: Hot inquiries ingested asynchronously (or any inquiry submitted with `draft_now=true` or manual **Generate draft**) call the Gemini API (`GEMINI_API_KEY`, model `GEMINI_MODEL`, default `gemini-3.5-flash-lite`) via [app/followup.py](app/followup.py).
+2. **Template fallback and quota cap**: If `GEMINI_API_KEY` is unset, the user's `DAILY_AI_DRAFT_LIMIT` is reached, or Gemini returns an error/rate limit, CloseLine falls back to a deterministic built-in template and records a safe error summary without logging keys or payloads.
+3. **Source label and safety check**: Every saved draft stores `ai` or `template` and displays it above the editor. Before and during editing, `check_draft_safety` flags invented prices, percentages, or claims that the lead replied or opened an email.
+4. **Human approval (simulated)**: Editing and clicking **Approve and send (simulated)** marks the first email as `sent`, transitions stage `New` to `Contacted`, and schedules a second follow-up due 3 days later (unless the lead is `Qualified` or `Closed`).
+5. **Second follow-up (`generate_second`)**: Once due (or triggered immediately with **Demo: make due now**), the user can generate, edit, and approve (simulated) a second email that references the first email without claiming the lead replied or opened it.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Browser["Browser UI (static/landing.html, static/index.html)"] -->|"Session cookie /api/*"| API["FastAPI App (app/main.py)"]
+    Webhook["External Client (X-API-Key)"] -->|"POST /api/leads/ingest"| API
+    API --> Auth["Security & Rate Limiter (app/security.py)"]
+    API --> Scoring["Rule-Based Scoring (app/scoring.py)"]
+    API --> Followup["Drafting & Safety Checks (app/followup.py)"]
+    Followup -->|"HTTPS when GEMINI_API_KEY set"| Gemini["Google Gemini API"]
+    API --> DB["SQLAlchemy ORM (app/db.py)"]
+    DB -->|"Default local"| SQLite["SQLite (closeline.db)"]
+    DB -->|"When DATABASE_URL set"| Postgres["PostgreSQL (psycopg)"]
+```
+
+| Layer | Technology |
+| --- | --- |
+| Backend API | FastAPI, Pydantic, Uvicorn |
+| Auth & Rate Limiting | `bcrypt`, `itsdangerous`, in-memory sliding-window `RateLimiter` |
+| Database & ORM | SQLAlchemy 2, SQLite (default), PostgreSQL (`psycopg[binary]`) |
+| LLM Integration | Google Gemini REST API via `httpx` |
+| Frontend | No-build React 18, `htm`, Tailwind CSS via CDN (`static/landing.html`, `static/index.html`) |
+| Testing & Deployment | `pytest`, `TestClient`, `Dockerfile`, `render.yaml` |
+
+## Quick Start
+
+### Windows (PowerShell)
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env
-# Set SIGNUP_CODE and SECRET_KEY in .env
-# Optional: add GEMINI_API_KEY in .env (without a key, CloseLine uses built-in templates)
+Copy-Item .env.example .env
+# Edit .env and set SIGNUP_CODE and SECRET_KEY (add GEMINI_API_KEY optionally)
 uvicorn app.main:app --reload --env-file .env
 ```
 
-- Landing page: `http://localhost:8000/`
-- Dashboard (requires signup/login with `SIGNUP_CODE`): `http://localhost:8000/app`
-- Health check: `http://localhost:8000/health`
+### macOS / Linux
 
-When `DATABASE_URL` is unset, CloseLine defaults to local SQLite (`sqlite:///closeline.db`).
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# Edit .env and set SIGNUP_CODE and SECRET_KEY (add GEMINI_API_KEY optionally)
+uvicorn app.main:app --reload --env-file .env
+```
 
-### Run Automated Tests (No Real AI Calls)
+Open `http://localhost:8000/` for the landing page and `http://localhost:8000/app` for the dashboard. For Render deployment with PostgreSQL, see [Dockerfile](Dockerfile) and [render.yaml](render.yaml) (which uses `/health` for health checks and normalizes `postgres://` and `postgresql://` URLs to `postgresql+psycopg://`).
+
+### Environment Variables (`.env.example`)
+
+| Variable | Default / Example | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | empty | Optional Gemini API key; when unset, CloseLine uses built-in templates |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID used for AI follow-up drafts |
+| `DATABASE_URL` | `sqlite:///closeline.db` | Database connection URL; defaults to SQLite when unset, supports PostgreSQL |
+| `SIGNUP_CODE` | empty | Required invite code for `POST /api/auth/signup` (signup returns `503` if unset) |
+| `SECRET_KEY` | empty | Signing secret for session cookies (`SESSION_SECRET` is also accepted; ephemeral fallback if unset) |
+| `ENV` | `development` | Set to `production` to enable `Secure` session cookies and HSTS headers |
+| `DAILY_AI_DRAFT_LIMIT` | `20` | Maximum AI-generated drafts per user per UTC day before falling back to templates |
+
+## Running Tests
 
 ```bash
 python -m pytest -v
 ```
 
-Tests run against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled / mocked `httpx` responses, covering scoring, score-gap calculation, invite-code auth, multi-user isolation, webhook `X-API-Key` auth, CSV/rate/daily-AI limits, draft safety flags, stage/reminder flows, analytics, `/health`, and PostgreSQL URL normalization.
+Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled or mocked `httpx` responses (no real AI calls).
 
-## Deploy on Render (PostgreSQL)
+## API Endpoints
 
-This repository includes a `Dockerfile` and `render.yaml` Blueprint for Render:
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Public | Runs `SELECT 1` and returns database dialect status |
+| `GET` | `/` | Public | Serves [static/landing.html](static/landing.html) |
+| `GET` | `/app` | Public | Serves [static/index.html](static/index.html) |
+| `POST` | `/api/auth/signup` | Public (`SIGNUP_CODE`) | Creates user, seeds 25 demo leads, sets cookie, returns `api_key` once |
+| `POST` | `/api/auth/login` | Public | Verifies password and sets signed `HttpOnly` session cookie |
+| `POST` | `/api/auth/logout` | Public | Clears the session cookie |
+| `GET` | `/api/auth/me` | Session cookie | Returns current user info and daily AI draft usage |
+| `POST` | `/api/auth/api-key/rotate` | Session cookie | Rotates the user's webhook API key and returns the new key once |
+| `GET` | `/api/leads` | Session cookie | Lists the logged-in user's leads sorted by score descending |
+| `GET` | `/api/analytics` | Session cookie | Computes tier, stage, source, overdue, and median approval metrics |
+| `POST` | `/api/leads/ingest` | `X-API-Key` | Webhook endpoint to ingest, score, and deduplicate a lead by email |
+| `POST` | `/api/leads/try-live` | Session cookie | Ingests a lead from the **Try it live** form and drafts immediately |
+| `POST` | `/api/leads/sample` | Session cookie | Generates and stores one synthetic sample lead |
+| `POST` | `/api/leads/upload-csv` | Session cookie | Imports and deduplicates leads from a CSV (max 1 MB, 500 rows) |
+| `POST` | `/api/leads/{lead_id}/generate-followup` | Session cookie | Generates or regenerates the first email draft |
+| `POST` | `/api/leads/{lead_id}/send-followup` | Session cookie | Approves and records a simulated first send, sets stage/3-day reminder |
+| `PATCH` | `/api/leads/{lead_id}/stage` | Session cookie | Updates lead stage (`New`, `Contacted`, `Qualified`, `Closed`) |
+| `POST` | `/api/leads/{lead_id}/generate-second-followup` | Session cookie | Generates or regenerates the second follow-up email draft |
+| `POST` | `/api/leads/{lead_id}/send-second-followup` | Session cookie | Approves and records a simulated second send and clears the reminder |
+| `POST` | `/api/leads/{lead_id}/make-due-now` | Session cookie | Demo helper that sets a scheduled follow-up reminder as due immediately |
+| `POST` | `/api/demo/reset` | Session cookie | Deletes only the current user's leads and re-seeds 25 synthetic leads |
 
-1. Push the `production` branch to GitHub (make sure `.env` and `*.db` are **not** committed).
-2. In the Render dashboard, select **New + → Blueprint** and connect your repository.
-3. `render.yaml` provisions a PostgreSQL database (`closeline-db`) and a Docker web service (`closeline`) with health checks on `/health`.
-4. Set the remaining secret environment variables in Render when prompted:
-   - `SECRET_KEY` — long random string used to sign `HttpOnly` session cookies (`Secure` and `SameSite=Lax` when `ENV=production`)
-   - `SIGNUP_CODE` — invite code required on `/api/auth/signup`
-   - `GEMINI_API_KEY` — optional Gemini API key (without it, built-in templates are used)
-   - `GEMINI_MODEL` — optional model ID (defaults to `gemini-3.5-flash-lite`)
-   - `DATABASE_URL` — wired automatically from `closeline-db` (`postgres://` and `postgresql://` prefixes are normalized to `postgresql+psycopg://`)
+## What Is Simulated and Limitations
 
-## Architecture
+- **Simulated email sending**: Approving a first or second draft records timestamps, status, and timeline events in the database only; no real email is delivered.
+- **Simulated behaviour signals**: **Try it live** fields (`website_visits`, `pricing_page_views`, `last_active_days`) are entered manually rather than collected from live web analytics.
+- **Synthetic seed data**: Each new account and **Reset demo data** action seeds 25 synthetic leads with randomized attributes and capture times in the last 48 hours.
+- **Assumed scoring weights**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not calibrated from historical close data.
+- **AI drafts require human review**: Regex checks in `check_draft_safety` catch common pricing, percentage, and reply/open patterns, but are not exhaustive and cannot guarantee factual accuracy.
+- **Single-process limits and CDN assets**: Rate limits and concurrent Hot-lead draft locks live in process memory (single-worker assumption), and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
 
-```text
-+---------------------------------------------------------------+
-|  Browser (No-build CDN React 18 + htm + Tailwind CSS)         |
-|  - /     static/landing.html  (Landing + Example Hot lead)    |
-|  - /app  static/index.html    (Auth, Queue, Follow-ups due,   |
-|                                All leads, Analytics,          |
-|                                Try it live, Lead panel)       |
-+-------------------------------+-------------------------------+
-                                | HTTP / JSON (/api/*, /health)
-                                v
-+---------------------------------------------------------------+
-|  FastAPI Backend (app/main.py, app/security.py)               |
-|  - Invite-code signup, bcrypt passwords, signed HttpOnly      |
-|    session cookies, and per-user X-API-Key webhooks           |
-|  - Owner-isolated leads, analytics, reminders, & demo reset   |
-|  - Sliding-window rate limits, CSV/field caps, security hdrs  |
-|  - Lifespan schema initialization & /health check             |
-+---------------+-------------------------------+---------------+
-                |                               |
-                v                               v
-+-------------------------------+  +----------------------------+
-|  app/scoring.py               |  |  app/followup.py           |
-|  - Fit (0-40) + Intent (0-60) |  |  - Gemini API drafting     |
-|  - Hot (75+), Warm (45-74),   |  |    with template fallback  |
-|    Cold (<45)                 |  |  - Safe error logging      |
-|  - Next action & score gap    |  |    (no secrets/bodies)     |
-|    ("What would raise score") |  |  - Draft safety checks     |
-+---------------+---------------+  +----------------------------+
-                |                               |
-                +---------------+---------------+
-                                v
-+---------------------------------------------------------------+
-|  Database via SQLAlchemy (app/db.py)                          |
-|  - PostgreSQL (via psycopg) when DATABASE_URL is set          |
-|  - SQLite (closeline.db) as local default                     |
-|  - users & owner-scoped leads tables                          |
-+---------------------------------------------------------------+
-```
+## Roadmap
 
-## Scoring Rules
+- Company-level workspaces with shared team queues and role-based permissions.
+- Real email delivery (SMTP or transactional provider) with bounce and unsubscribe handling.
+- Bidirectional CRM integrations to sync leads, stages, and approved activity logs.
+- Scoring weights calibrated from real conversion and closed-won outcomes.
 
-- **Firmographic Fit (max 40)**: company size (3–15), target industry (+10 for SaaS, FinTech, Manufacturing, Healthcare, Retail), role (+15 decision-maker, +8 manager).
-- **Behavioural Intent (max 60)**: pricing page views (+10 each, max 30), website visits (+1 each, max 15), recency (+15 if active within 7 days, +7 within 30 days).
-- **Tiers & Next Actions**:
-  - `Hot` (75+): **Call today**
-  - `Warm` (45–74): **Send industry example**
-  - `Cold` (<45): **Add to nurture list**
+## Author
 
-## What Is Simulated
-
-- **Email sending**: Clicking **Approve and send (simulated)** or **Approve and send 2nd email (simulated)** records approval, timestamps, and stage/reminder transitions in the database — no real email leaves the system.
-- **Seed lead data**: Each newly registered user receives 25 synthetic leads (and can reset only their own workspace via **Reset demo data**).
-- **Try it live behaviour fields**: Website visits, pricing page views, and days since active are manually entered simulated signals for testing scoring.
-- **Demo: make due now**: Moves a scheduled 3-day follow-up reminder to due immediately so the second-email flow can be demonstrated without waiting 3 days.
-
-## Limitations
-
-- **Single-process in-memory rate limits & draft lock**: Sliding-window rate limiting and concurrent Hot-lead draft guards live in process memory and assume a single web worker/instance.
-- **Draft safety checks**: Regex heuristics flag monetary figures, percentages, and replied/opened claims for human review, but cannot catch every possible hallucination; human review before approval is required.
-- **CDN dependencies**: The frontend loads React, htm, and Tailwind CSS from public CDNs and requires internet access in the browser.
-- **AI quota / fallback**: When `GEMINI_API_KEY` is unset, the per-user daily cap (`DAILY_AI_DRAFT_LIMIT`) is reached, or Gemini returns an error, CloseLine falls back to deterministic templates and labels each draft's source (`ai` or `template`).
+Het Chaudhari, Adani University, Ahmedabad. Built for the SVC AIML Buildathon 2026.
