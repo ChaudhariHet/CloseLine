@@ -38,7 +38,7 @@ CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (F
 - **3-day follow-up reminders**: Schedules a second follow-up 3 days after a simulated first send, exposes a **Follow-ups due** queue, stops reminders automatically when a lead moves to `Qualified` or `Closed`, and includes a **Demo: make due now** trigger.
 - **Lead stages and activity timeline**: Tracks `New`, `Contacted`, `Qualified`, and `Closed` stages (editable in the panel and filterable in lists) alongside a persisted per-lead activity timeline.
 - **Real database analytics**: Calculates counts by tier, stage, and source, waiting > 24h count, due reminders, and median capture-to-first-approved duration directly from SQLite or PostgreSQL.
-- **Database-backed job queue**: Persists background work in a SQL `jobs` table (`type`, `payload`, `owner_id`, `status`, `attempts`, `run_at`, `last_error`) processed by an in-process worker thread started with the app, with exponential backoff retries and recovery of pending/interrupted jobs on restart (no Redis, Celery, or external broker).
+- **Database-backed job queue**: Persists background work in a SQL `jobs` table (`type`, `payload`, `owner_id`, `status`, `attempts`, `run_at`, `last_error`) processed by an in-process worker thread started with the app, with exponential backoff retries, stale-lock reaping, sanitized `last_error` recording (exception type or safe internal message only), and recovery of pending/interrupted jobs on restart (no Redis, Celery, or external broker).
 - **Multi-user isolation and webhook ingestion**: Supports invite-code signup (`SIGNUP_CODE`), `bcrypt` password hashing, signed `HttpOnly` session cookies (`SECRET_KEY` / `SESSION_SECRET`), per-user `X-API-Key` webhook ingestion with key rotation, email deduplication per owner, CSV upload (up to 1 MB / 500 rows), **Try it live** testing, **Reset demo data** per account, sliding-window rate limits, daily AI draft caps, and dark/light themes.
 
 ## How Scoring Works
@@ -134,9 +134,10 @@ Open `http://localhost:8000/` for the landing page and `http://localhost:8000/ap
 | `DAILY_AI_DRAFT_LIMIT` | `20` | Maximum AI-generated drafts per user per UTC day before falling back to templates |
 | `JOB_WORKER_ENABLED` | `1` | Set to `0`/`false` to disable the in-process background job worker thread |
 | `JOB_POLL_SECONDS` | `1` | Polling interval in seconds for the job worker when idle |
-| `JOB_MAX_ATTEMPTS` | `5` | Maximum attempts before a failing job is marked `failed` |
+| `JOB_MAX_ATTEMPTS` | `5` | Maximum attempts before a failing job is marked `failed` (capped at `20`) |
 | `JOB_RETRY_BASE_SECONDS` | `5` | Base delay in seconds for exponential retry backoff |
 | `JOB_RETRY_MAX_SECONDS` | `300` | Maximum delay cap in seconds between job retries |
+| `JOB_STALE_SECONDS` | `300` | Seconds before a stale `running` job lock is re-queued |
 
 ## Running Tests
 
@@ -181,7 +182,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 - **Synthetic seed data**: Each new account and **Reset demo data** action seeds 25 synthetic leads with randomized attributes and capture times in the last 48 hours.
 - **Assumed scoring weights**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not calibrated from historical close data.
 - **AI drafts require human review**: Regex checks in `check_draft_safety` catch common pricing, percentage, and reply/open patterns, but are not exhaustive and cannot guarantee factual accuracy.
-- **Single-process worker, limits, and CDN assets**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE`, but startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent). In-memory sliding-window rate limits also assume a single process, and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
+- **Single-process worker, limits, and CDN assets**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE` and stale `running` locks expire after `JOB_STALE_SECONDS`, while startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent) and `last_error` stores only exception class names or safe internal messages (never raw exception text). In-memory sliding-window rate limits also assume a single process, and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
 
 ## Roadmap
 

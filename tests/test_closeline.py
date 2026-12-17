@@ -803,6 +803,146 @@ class TestJobQueue(_IsolatedAppTestCase):
         self.assertEqual(len(lead2_jobs), 1)
         self.assertEqual(lead2_jobs[0]["status"], "cancelled")
 
+    def test_last_error_redacts_secrets_and_personal_data(self):
+        secret_exc = RuntimeError("postgresql://user:supersecret@host/db priya@acme.com sk-secret-123")
+        with patch.object(self.main_mod, "generate", side_effect=secret_exc):
+            r = self.client.post(
+                "/api/leads/ingest",
+                headers={"X-API-Key": self.api_key},
+                json=self._hot_payload("redact@example.com"),
+            )
+            self.assertEqual(r.status_code, 200)
+            job_id = r.json()["job_id"]
+
+            self.assertTrue(self.jobs_mod.run_once(now=datetime.now(timezone.utc)))
+            job = self.client.get(f"/api/jobs/{job_id}").json()
+            self.assertEqual(job["last_error"], "RuntimeError")
+            self.assertNotIn("supersecret", job["last_error"])
+            self.assertNotIn("priya@acme.com", job["last_error"])
+            self.assertNotIn("sk-secret-123", job["last_error"])
+
+    def test_stale_running_job_is_reaped(self):
+        r = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json=self._hot_payload("stale@example.com"),
+        )
+        self.assertEqual(r.status_code, 200)
+        lead_id = r.json()["id"]
+        job_id = r.json()["job_id"]
+
+        t0 = datetime.now(timezone.utc)
+        self.assertEqual(self.jobs_mod.claim_next(now=t0), job_id)
+
+        # Not stale after 60 seconds
+        self.assertEqual(
+            self.jobs_mod.reap_stale_running(now=t0 + timedelta(seconds=60), stale_after_seconds=300),
+            0,
+        )
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json()["status"], "running")
+
+        # Stale after 301 seconds -> re-queued and then completed
+        t_stale = t0 + timedelta(seconds=301)
+        self.assertEqual(
+            self.jobs_mod.reap_stale_running(now=t_stale, stale_after_seconds=300),
+            1,
+        )
+        requeued = self.client.get(f"/api/jobs/{job_id}").json()
+        self.assertEqual(requeued["status"], "pending")
+
+        self.assertEqual(self.jobs_mod.process_until_idle(now=t_stale), 1)
+        done = self.client.get(f"/api/jobs/{job_id}").json()
+        self.assertEqual(done["status"], "succeeded")
+
+        leads = self.client.get("/api/leads").json()
+        target = next(item for item in leads if item["id"] == lead_id)
+        self.assertEqual(target["status"], "drafted")
+
+    def test_ensure_reminder_jobs_does_not_duplicate_processed_reminders(self):
+        leads = self.client.get("/api/leads").json()
+        lead_id = leads[0]["id"]
+        gen = self.client.post(f"/api/leads/{lead_id}/generate-followup").json()
+        self.client.post(
+            f"/api/leads/{lead_id}/send-followup",
+            json={"subject": gen["generated_email_subject"], "body": gen["generated_email_body"]},
+        )
+        self.assertEqual(self.client.post(f"/api/leads/{lead_id}/make-due-now").status_code, 200)
+        self.assertEqual(self.jobs_mod.process_until_idle(), 1)
+
+        self.main_mod.ensure_reminder_jobs()
+        self.main_mod.ensure_reminder_jobs()
+
+        jobs_for_lead = self.client.get(f"/api/jobs?lead_id={lead_id}").json()
+        pending_reminders = [
+            j for j in jobs_for_lead if j["type"] == "process_reminder" and j["status"] == "pending"
+        ]
+        self.assertEqual(pending_reminders, [])
+
+    def test_retry_limits_enforced_in_claim_and_enqueue(self):
+        with patch.dict(os.environ, {"JOB_MAX_ATTEMPTS": "999"}):
+            r = self.client.post(
+                "/api/leads/ingest",
+                headers={"X-API-Key": self.api_key},
+                json=self._hot_payload("cap@example.com"),
+            )
+            self.assertEqual(r.status_code, 200)
+            job_id = r.json()["job_id"]
+
+        job = self.client.get(f"/api/jobs/{job_id}").json()
+        self.assertLessEqual(job["max_attempts"], 20)
+
+        with self.db_mod.Session() as s:
+            db_job = s.get(self.db_mod.Job, job_id)
+            db_job.attempts = db_job.max_attempts
+            s.commit()
+
+        self.assertIsNone(self.jobs_mod.claim_next(now=datetime.now(timezone.utc) + timedelta(days=1)))
+        self.assertLessEqual(self.jobs_mod.backoff_seconds(10000), 300)
+
+    def test_worker_logs_errors_and_tracks_unexpected_exit(self):
+        calls = 0
+
+        def flaky_run_once(now=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("db down")
+            return False
+
+        worker = self.jobs_mod.Worker(poll_interval=0.02)
+        with patch.object(self.jobs_mod, "run_once", side_effect=flaky_run_once):
+            with self.assertLogs("uvicorn.error", level="ERROR") as cm:
+                worker.start()
+                try:
+                    deadline = time.monotonic() + 2.0
+                    while calls < 2 and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                finally:
+                    worker.stop()
+
+        logged = "\n".join(cm.output)
+        self.assertIn("RuntimeError", logged)
+        self.assertNotIn("db down", logged)
+        self.assertFalse(worker.unexpected_exit)
+
+        class _FatalError(BaseException):
+            pass
+
+        worker2 = self.jobs_mod.Worker(poll_interval=0.02)
+        with patch.object(self.jobs_mod, "run_once", side_effect=_FatalError("fatal")):
+            with self.assertLogs("uvicorn.error", level="ERROR") as cm2:
+                worker2.start()
+                try:
+                    deadline = time.monotonic() + 2.0
+                    while worker2.is_alive and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                finally:
+                    worker2.stop()
+
+        self.assertTrue(worker2.unexpected_exit)
+        self.assertEqual(worker2.last_error_type, "_FatalError")
+        self.assertIn("_FatalError", "\n".join(cm2.output))
+
 
 if __name__ == "__main__":
     unittest.main()

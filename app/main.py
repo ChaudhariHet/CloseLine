@@ -80,6 +80,17 @@ def ensure_reminder_jobs() -> None:
         for lead in leads_due:
             if not lead.owner_id:
                 continue
+            timeline = list(lead.activities or [])
+            last_rem_event = next(
+                (
+                    item.get("event")
+                    for item in reversed(timeline)
+                    if item.get("event") in ("Follow-up scheduled", "Follow-up due")
+                ),
+                None,
+            )
+            if last_rem_event == "Follow-up due":
+                continue
             existing = (
                 s.query(Job.id)
                 .filter(
@@ -112,11 +123,13 @@ async def lifespan(_app: FastAPI):
     if jobs.worker_enabled():
         worker = jobs.Worker()
         worker.start()
+    _app.state.job_worker = worker
     try:
         yield
     finally:
         if worker:
             worker.stop()
+        _app.state.job_worker = None
 
 
 app = FastAPI(title="CloseLine", lifespan=lifespan)
@@ -245,7 +258,7 @@ def handle_draft_first(s, job):
     lead_id = job.payload["lead_id"]
     with _draft_lock:
         if lead_id in _drafting_ids:
-            raise RuntimeError("Draft already in progress")
+            raise jobs.RetryableJobError("Draft already in progress")
         _drafting_ids.add(lead_id)
     try:
         lead = s.query(Lead).filter(Lead.id == lead_id, Lead.owner_id == job.owner_id).first()
@@ -268,6 +281,7 @@ def handle_process_reminder(s, job):
     due = jobs._aware(lead.followup_due_at)
     now = jobs.utcnow()
     if due > now:
+        jobs.cancel_pending(s, job.owner_id, lead.id, "process_reminder")
         jobs.enqueue(s, "process_reminder", job.owner_id, {"lead_id": lead.id}, run_at=due, dedupe=False)
         s.commit()
         return
@@ -323,13 +337,18 @@ def save(item, owner_id: int, enqueue_draft: bool = False, created_at=None, draf
             s.add(lead)
         s.flush()
         if draft_now and not lead.generated_email_body:
+            acquired = False
             with _draft_lock:
-                _drafting_ids.add(lead.id)
-            try:
-                notice = apply_draft(s, lead)
-            finally:
-                with _draft_lock:
-                    _drafting_ids.discard(lead.id)
+                if lead.id not in _drafting_ids:
+                    _drafting_ids.add(lead.id)
+                    acquired = True
+            if acquired:
+                try:
+                    notice = apply_draft(s, lead)
+                    jobs.cancel_pending(s, owner_id, lead.id, "draft_first")
+                finally:
+                    with _draft_lock:
+                        _drafting_ids.discard(lead.id)
         if enqueue_draft and not draft_now and tier == "Hot" and lead.status == "new" and not lead.generated_email_body:
             job = jobs.enqueue(s, "draft_first", owner_id, {"lead_id": lead.id})
             job_id = job.id

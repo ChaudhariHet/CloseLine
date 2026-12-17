@@ -5,12 +5,29 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+from sqlalchemy import or_
+
 from . import db as _db
 from .security import env_int
 
 logger = logging.getLogger("uvicorn.error")
 
 HANDLERS: dict[str, Callable[..., None]] = {}
+MAX_ALLOWED_ATTEMPTS = 20
+
+
+class RetryableJobError(RuntimeError):
+    """Controlled retryable error carrying a non-sensitive message safe for jobs.last_error."""
+
+    def __init__(self, safe_message: str):
+        super().__init__(safe_message)
+        self.safe_message = safe_message
+
+
+def _safe_error_message(exc: Exception) -> str:
+    if isinstance(exc, RetryableJobError):
+        return exc.safe_message
+    return type(exc).__name__
 
 
 def register(job_type: str):
@@ -53,7 +70,8 @@ def _aware(dt: datetime | None) -> datetime | None:
 def backoff_seconds(attempts: int) -> int:
     base = env_int("JOB_RETRY_BASE_SECONDS", 5)
     cap = env_int("JOB_RETRY_MAX_SECONDS", 300)
-    return min(base * (2 ** max(0, attempts - 1)), cap)
+    exp = min(max(0, attempts - 1), 30)
+    return min(base * (2 ** exp), cap)
 
 
 def enqueue(
@@ -88,7 +106,7 @@ def enqueue(
         lead_id=lead_id,
         status="pending",
         attempts=0,
-        max_attempts=env_int("JOB_MAX_ATTEMPTS", 5),
+        max_attempts=min(env_int("JOB_MAX_ATTEMPTS", 5), MAX_ALLOWED_ATTEMPTS),
         run_at=_aware(run_at) or now,
         created_at=now,
         updated_at=now,
@@ -120,7 +138,11 @@ def claim_next(now: datetime | None = None) -> int | None:
         for _ in range(3):
             row = (
                 s.query(_db.Job.id)
-                .filter(_db.Job.status == "pending", _db.Job.run_at <= ref_now)
+                .filter(
+                    _db.Job.status == "pending",
+                    _db.Job.run_at <= ref_now,
+                    _db.Job.attempts < _db.Job.max_attempts,
+                )
                 .order_by(_db.Job.run_at.asc(), _db.Job.id.asc())
                 .first()
             )
@@ -129,7 +151,11 @@ def claim_next(now: datetime | None = None) -> int | None:
             job_id = row[0]
             updated = (
                 s.query(_db.Job)
-                .filter(_db.Job.id == job_id, _db.Job.status == "pending")
+                .filter(
+                    _db.Job.id == job_id,
+                    _db.Job.status == "pending",
+                    _db.Job.attempts < _db.Job.max_attempts,
+                )
                 .update(
                     {
                         "status": "running",
@@ -154,22 +180,25 @@ def run_once(now: datetime | None = None) -> bool:
         return False
 
     with _db.Session() as s:
-        job = s.get(_db.Job, job_id)
-        if not job:
-            return False
-        job_type = job.type
-        attempts = job.attempts
-        max_attempts = job.max_attempts
-        handler = HANDLERS.get(job_type)
-        if handler is None:
-            job.status = "failed"
-            job.last_error = f"Unknown job type: {job_type}"
-            job.locked_at = None
-            job.updated_at = utcnow()
-            s.commit()
-            return True
-
+        job_type = "unknown"
+        attempts = 0
+        max_attempts = 0
         try:
+            job = s.get(_db.Job, job_id)
+            if not job:
+                return False
+            job_type = job.type
+            attempts = job.attempts
+            max_attempts = job.max_attempts
+            handler = HANDLERS.get(job_type)
+            if handler is None:
+                job.status = "failed"
+                job.last_error = "Unknown job type"
+                job.locked_at = None
+                job.updated_at = utcnow()
+                s.commit()
+                return True
+
             handler(s, job)
             job = s.get(_db.Job, job_id)
             if job:
@@ -180,7 +209,7 @@ def run_once(now: datetime | None = None) -> bool:
                 s.commit()
         except Exception as exc:
             s.rollback()
-            err_msg = f"{type(exc).__name__}: {str(exc)[:200]}"
+            err_msg = _safe_error_message(exc)
             logger.warning(
                 "Job %s (%s) failed attempt %s/%s: %s",
                 job_id,
@@ -202,6 +231,35 @@ def run_once(now: datetime | None = None) -> bool:
                         failed_job.run_at = ref_now + timedelta(seconds=backoff_seconds(failed_job.attempts))
                     err_s.commit()
     return True
+
+
+def reap_stale_running(now: datetime | None = None, stale_after_seconds: int | None = None) -> int:
+    """Re-queue or fail running jobs whose lock has expired."""
+    ref_now = _aware(now) or utcnow()
+    stale_secs = stale_after_seconds if stale_after_seconds is not None else env_int("JOB_STALE_SECONDS", 300)
+    cutoff = ref_now - timedelta(seconds=stale_secs)
+    with _db.Session() as s:
+        stale = (
+            s.query(_db.Job)
+            .filter(
+                _db.Job.status == "running",
+                or_(_db.Job.locked_at.is_(None), _db.Job.locked_at <= cutoff),
+            )
+            .all()
+        )
+        for job in stale:
+            job.locked_at = None
+            job.updated_at = ref_now
+            if job.attempts >= job.max_attempts:
+                job.status = "failed"
+                job.last_error = "Job timed out while running"
+            else:
+                job.status = "pending"
+                job.run_at = ref_now
+                job.last_error = "Stale lock expired; re-queued"
+        if stale:
+            s.commit()
+        return len(stale)
 
 
 def recover_interrupted() -> int:
@@ -239,6 +297,9 @@ class Worker:
         self.poll_interval = poll_interval if poll_interval is not None else _env_float("JOB_POLL_SECONDS", 1.0)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.consecutive_errors = 0
+        self.last_error_type: str | None = None
+        self.unexpected_exit = False
 
     @property
     def is_alive(self) -> bool:
@@ -248,6 +309,7 @@ class Worker:
         if self.is_alive:
             return
         self._stop.clear()
+        self.unexpected_exit = False
         self._thread = threading.Thread(target=self._loop, name="closeline-job-worker", daemon=True)
         self._thread.start()
 
@@ -257,15 +319,30 @@ class Worker:
             self._thread.join(timeout=timeout)
 
     def _loop(self) -> None:
+        recovered = False
         try:
-            recover_interrupted()
-        except Exception as exc:
-            logger.warning("Job worker startup recovery failed (%s)", type(exc).__name__)
-        while not self._stop.is_set():
-            did = False
-            try:
-                did = run_once()
-            except Exception as exc:
-                logger.warning("Job worker loop error (%s)", type(exc).__name__)
-            if not did:
-                self._stop.wait(self.poll_interval)
+            while not self._stop.is_set():
+                did = False
+                try:
+                    if not recovered:
+                        recover_interrupted()
+                        recovered = True
+                    reap_stale_running()
+                    did = run_once()
+                    self.consecutive_errors = 0
+                    self.last_error_type = None
+                except Exception as exc:
+                    self.consecutive_errors += 1
+                    self.last_error_type = type(exc).__name__
+                    logger.error(
+                        "Job worker loop error (%s, consecutive=%s)",
+                        type(exc).__name__,
+                        self.consecutive_errors,
+                    )
+                if not did:
+                    self._stop.wait(self.poll_interval)
+        except BaseException as exc:
+            self.unexpected_exit = True
+            self.last_error_type = type(exc).__name__
+            logger.error("Job worker thread exited unexpectedly (%s)", type(exc).__name__)
+            raise
