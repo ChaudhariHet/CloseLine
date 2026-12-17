@@ -2,11 +2,12 @@ import csv, hmac, io, os, random, statistics, threading, uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, text
-from .db import Base, engine, init_db, Session, Lead, User, _iso
+from .db import Base, engine, init_db, Session, Lead, User, Job, _iso
+from . import jobs
 from .scoring import score_lead, next_action
 from .followup import generate, generate_second
 from .security import (
@@ -63,10 +64,59 @@ class LoginIn(BaseModel):
     password: str = Field(min_length=1, max_length=72)
 
 
+def ensure_reminder_jobs() -> None:
+    """Backfill process_reminder jobs for existing leads with a scheduled followup_due_at."""
+    with Session() as s:
+        leads_due = (
+            s.query(Lead)
+            .filter(
+                Lead.followup_due_at.isnot(None),
+                Lead.second_sent_at.is_(None),
+                Lead.stage.notin_(("Qualified", "Closed")),
+            )
+            .all()
+        )
+        created = False
+        for lead in leads_due:
+            if not lead.owner_id:
+                continue
+            existing = (
+                s.query(Job.id)
+                .filter(
+                    Job.owner_id == lead.owner_id,
+                    Job.lead_id == lead.id,
+                    Job.type == "process_reminder",
+                    Job.status.in_(("pending", "running")),
+                )
+                .first()
+            )
+            if not existing:
+                jobs.enqueue(
+                    s,
+                    "process_reminder",
+                    lead.owner_id,
+                    {"lead_id": lead.id},
+                    run_at=lead.followup_due_at,
+                    dedupe=False,
+                )
+                created = True
+        if created:
+            s.commit()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    yield
+    ensure_reminder_jobs()
+    worker = None
+    if jobs.worker_enabled():
+        worker = jobs.Worker()
+        worker.start()
+    try:
+        yield
+    finally:
+        if worker:
+            worker.stop()
 
 
 app = FastAPI(title="CloseLine", lifespan=lifespan)
@@ -190,23 +240,48 @@ def apply_draft(s, lead):
     return d.get("notice")
 
 
-def draft_task(lead_id: int, owner_id: int):
+@jobs.register("draft_first")
+def handle_draft_first(s, job):
+    lead_id = job.payload["lead_id"]
     with _draft_lock:
         if lead_id in _drafting_ids:
-            return
+            raise RuntimeError("Draft already in progress")
         _drafting_ids.add(lead_id)
     try:
-        with Session() as s:
-            lead = s.query(Lead).filter(Lead.id == lead_id, Lead.owner_id == owner_id).first()
-            if lead and lead.status == "new" and not lead.generated_email_body:
-                apply_draft(s, lead)
-                s.commit()
+        lead = s.query(Lead).filter(Lead.id == lead_id, Lead.owner_id == job.owner_id).first()
+        if lead and lead.status == "new" and not lead.generated_email_body:
+            apply_draft(s, lead)
+            s.commit()
     finally:
         with _draft_lock:
             _drafting_ids.discard(lead_id)
 
 
-def save(item, owner_id: int, tasks=None, created_at=None, draft_now=False):
+@jobs.register("process_reminder")
+def handle_process_reminder(s, job):
+    lead_id = job.payload["lead_id"]
+    lead = s.query(Lead).filter(Lead.id == lead_id, Lead.owner_id == job.owner_id).first()
+    if not lead:
+        return
+    if lead.second_sent_at or (lead.stage or "New") in ("Qualified", "Closed") or lead.followup_due_at is None:
+        return
+    due = jobs._aware(lead.followup_due_at)
+    now = jobs.utcnow()
+    if due > now:
+        jobs.enqueue(s, "process_reminder", job.owner_id, {"lead_id": lead.id}, run_at=due, dedupe=False)
+        s.commit()
+        return
+    timeline = list(lead.activities or [])
+    last = next(
+        (item for item in reversed(timeline) if item.get("event") in ("Follow-up scheduled", "Follow-up due")),
+        None,
+    )
+    if not last or last.get("event") != "Follow-up due":
+        add_activity(lead, "Follow-up due", "Second follow-up reminder is due", at=now)
+        s.commit()
+
+
+def save(item, owner_id: int, enqueue_draft: bool = False, created_at=None, draft_now: bool = False):
     data = item.model_dump()
     data["email"] = data["email"].strip().lower()
     data["full_name"] = data["full_name"].strip()
@@ -214,6 +289,7 @@ def save(item, owner_id: int, tasks=None, created_at=None, draft_now=False):
     score, tier, reasons = score_lead(data)
     notice = None
     is_duplicate = False
+    job_id = None
     with Session() as s:
         existing = (
             s.query(Lead)
@@ -254,10 +330,13 @@ def save(item, owner_id: int, tasks=None, created_at=None, draft_now=False):
             finally:
                 with _draft_lock:
                     _drafting_ids.discard(lead.id)
+        if enqueue_draft and not draft_now and tier == "Hot" and lead.status == "new" and not lead.generated_email_body:
+            job = jobs.enqueue(s, "draft_first", owner_id, {"lead_id": lead.id})
+            job_id = job.id
         s.commit()
         out = lead.dict()
-    if tasks and not draft_now and tier == "Hot" and out["status"] == "new" and not out["generated_email_body"]:
-        tasks.add_task(draft_task, out["id"], owner_id)
+    if job_id is not None:
+        out["job_id"] = job_id
     out["duplicate"] = is_duplicate
     if notice:
         out["draft_notice"] = notice
@@ -437,7 +516,6 @@ def analytics(user: User = Depends(require_user)):
 @app.post("/api/leads/ingest")
 def ingest(
     item: LeadIn,
-    tasks: BackgroundTasks,
     request: Request,
     draft_now: bool = False,
     user: User = Depends(require_webhook_user),
@@ -445,13 +523,12 @@ def ingest(
     rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
     if draft_now:
         rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
-    return save(item, owner_id=user.id, tasks=tasks, draft_now=draft_now)
+    return save(item, owner_id=user.id, enqueue_draft=True, draft_now=draft_now)
 
 
 @app.post("/api/leads/try-live")
 def try_live(
     item: LeadIn,
-    tasks: BackgroundTasks,
     request: Request,
     draft_now: bool = True,
     user: User = Depends(require_user),
@@ -459,17 +536,17 @@ def try_live(
     rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
     if draft_now:
         rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
-    return save(item, owner_id=user.id, tasks=tasks, draft_now=draft_now)
+    return save(item, owner_id=user.id, enqueue_draft=True, draft_now=draft_now)
 
 
 @app.post("/api/leads/sample")
-def add_sample(tasks: BackgroundTasks, request: Request, user: User = Depends(require_user)):
+def add_sample(request: Request, user: User = Depends(require_user)):
     rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
-    return save(sample(), owner_id=user.id, tasks=tasks)
+    return save(sample(), owner_id=user.id, enqueue_draft=True)
 
 
 @app.post("/api/leads/upload-csv")
-def upload(file: UploadFile, tasks: BackgroundTasks, request: Request, user: User = Depends(require_user)):
+def upload(file: UploadFile, request: Request, user: User = Depends(require_user)):
     rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
     raw = file.file.read(MAX_CSV_BYTES + 1)
     if len(raw) > MAX_CSV_BYTES:
@@ -486,7 +563,7 @@ def upload(file: UploadFile, tasks: BackgroundTasks, request: Request, user: Use
         except ValueError:
             skipped.append(n)
             continue
-        res = save(item, owner_id=user.id, tasks=tasks)
+        res = save(item, owner_id=user.id, enqueue_draft=True)
         if res.get("duplicate"):
             updated += 1
         else:
@@ -534,8 +611,11 @@ def send(lead_id: int, draft: Draft, user: User = Depends(require_user)):
             due = now + timedelta(days=3)
             lead.followup_due_at = due
             add_activity(lead, "Follow-up scheduled", f"Second follow-up due {due.strftime('%Y-%m-%d')}", at=now)
+            jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
+            jobs.enqueue(s, "process_reminder", user.id, {"lead_id": lead.id}, run_at=due, dedupe=False)
         else:
             lead.followup_due_at = None
+            jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
         s.commit()
         return lead.dict()
 
@@ -551,6 +631,7 @@ def update_stage(lead_id: int, body: StageUpdate, user: User = Depends(require_u
             if lead.followup_due_at is not None:
                 stopped = " (reminders stopped)"
             lead.followup_due_at = None
+            jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
         if old_stage != body.stage:
             add_activity(lead, "Stage changed", f"{old_stage} → {body.stage}{stopped}")
         s.commit()
@@ -585,6 +666,7 @@ def send_second(lead_id: int, draft: Draft, user: User = Depends(require_user)):
         lead.second_email_body = draft.body
         lead.second_sent_at = now
         lead.followup_due_at = None
+        jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
         add_activity(lead, "Approved (simulated)", "Second follow-up approved and sent (simulated)", at=now)
         s.commit()
         return lead.dict()
@@ -604,14 +686,43 @@ def make_due_now(lead_id: int, user: User = Depends(require_user)):
         now = datetime.now(timezone.utc)
         lead.followup_due_at = now - timedelta(minutes=1)
         add_activity(lead, "Follow-up due", "Reminder marked due now (demo)", at=now)
+        jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
+        jobs.enqueue(s, "process_reminder", user.id, {"lead_id": lead.id}, run_at=now, dedupe=False)
         s.commit()
         return lead.dict()
+
+
+@app.get("/api/jobs")
+def list_jobs(
+    status: Literal["pending", "running", "succeeded", "failed", "cancelled"] | None = None,
+    lead_id: int | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    user: User = Depends(require_user),
+):
+    with Session() as s:
+        q = s.query(Job).filter(Job.owner_id == user.id)
+        if status is not None:
+            q = q.filter(Job.status == status)
+        if lead_id is not None:
+            q = q.filter(Job.lead_id == lead_id)
+        rows = q.order_by(Job.id.desc()).limit(limit).all()
+        return [j.public_dict() for j in rows]
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: int, user: User = Depends(require_user)):
+    with Session() as s:
+        job = s.query(Job).filter(Job.id == job_id, Job.owner_id == user.id).first()
+        if not job:
+            raise HTTPException(404, "Job not found")
+        return job.public_dict()
 
 
 @app.post("/api/demo/reset")
 def reset_demo(user: User = Depends(require_user)):
     """Clears only the logged-in user's leads and re-seeds 25 synthetic demo leads for them."""
     with Session() as s:
+        s.query(Job).filter(Job.owner_id == user.id).delete()
         s.query(Lead).filter(Lead.owner_id == user.id).delete()
         s.commit()
     seed_demo_leads(owner_id=user.id)

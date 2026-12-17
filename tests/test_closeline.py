@@ -1,6 +1,8 @@
+from datetime import datetime, timedelta, timezone
 import importlib
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -176,14 +178,17 @@ class _IsolatedAppTestCase(unittest.TestCase):
         )
         cls._env_patch.start()
         import app.db
+        import app.jobs
         import app.main
         import app.security
 
         importlib.reload(app.security)
         importlib.reload(app.db)
+        importlib.reload(app.jobs)
         importlib.reload(app.main)
         cls.main_mod = app.main
         cls.db_mod = app.db
+        cls.jobs_mod = app.jobs
         cls.security_mod = app.security
 
     @classmethod
@@ -199,6 +204,7 @@ class _IsolatedAppTestCase(unittest.TestCase):
     def setUp(self):
         self.security_mod.rate_limiter.reset()
         with self.db_mod.Session() as s:
+            s.query(self.db_mod.Job).delete()
             s.query(self.db_mod.Lead).delete()
             s.query(self.db_mod.User).delete()
             s.commit()
@@ -566,6 +572,236 @@ class TestMultiUserSecurityAndLimits(_IsolatedAppTestCase):
             r = c.get("/health")
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.json(), {"status": "ok", "database": "sqlite"})
+
+
+class TestJobQueue(_IsolatedAppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self._new_client()
+        r = self._signup(self.client, "jobs@example.com")
+        self.assertEqual(r.status_code, 200)
+        self.api_key = r.json()["api_key"]
+
+    def tearDown(self):
+        self.client.close()
+
+    def _hot_payload(self, email: str) -> dict:
+        return {
+            "full_name": "Priya Nair",
+            "email": email,
+            "company_name": "Acme FinTech",
+            "company_size": 500,
+            "industry": "FinTech",
+            "job_title": "VP Marketing",
+            "website_visits": 12,
+            "pricing_page_views": 3,
+            "last_active_days": 2,
+        }
+
+    def test_hot_ingest_enqueues_job_and_status_endpoint_is_scoped(self):
+        r = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json=self._hot_payload("hot1@example.com"),
+        )
+        self.assertEqual(r.status_code, 200)
+        lead = r.json()
+        self.assertIsNone(lead["generated_email_body"])
+        job_id = lead.get("job_id")
+        self.assertIsNotNone(job_id)
+
+        # Seeded demo leads must not create jobs; only the ingested Hot lead has one
+        listed = self.client.get("/api/jobs").json()
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["id"], job_id)
+
+        j = self.client.get(f"/api/jobs/{job_id}")
+        self.assertEqual(j.status_code, 200)
+        self.assertEqual(j.json()["status"], "pending")
+        self.assertEqual(j.json()["type"], "draft_first")
+
+        # Other user gets 404; unauthenticated gets 401
+        other = self._new_client()
+        self.assertEqual(self._signup(other, "other@example.com").status_code, 200)
+        self.assertEqual(other.get(f"/api/jobs/{job_id}").status_code, 404)
+        other.close()
+
+        anon = self._new_client()
+        self.assertEqual(anon.get(f"/api/jobs/{job_id}").status_code, 401)
+        self.assertEqual(anon.get("/api/jobs").status_code, 401)
+        anon.close()
+
+        self.assertEqual(self.jobs_mod.process_until_idle(), 1)
+        j_done = self.client.get(f"/api/jobs/{job_id}").json()
+        self.assertEqual(j_done["status"], "succeeded")
+
+        leads = self.client.get("/api/leads").json()
+        target = next(item for item in leads if item["id"] == lead["id"])
+        self.assertEqual(target["status"], "drafted")
+        self.assertEqual(target["draft_source"], "template")
+
+    def test_retry_with_backoff_then_success(self):
+        mock_gen = MagicMock(
+            side_effect=[
+                RuntimeError("boom"),
+                {
+                    "subject_line": "S",
+                    "email_body": "B",
+                    "source": "ai",
+                    "notice": None,
+                },
+            ]
+        )
+        with patch.object(self.main_mod, "generate", mock_gen):
+            r = self.client.post(
+                "/api/leads/ingest",
+                headers={"X-API-Key": self.api_key},
+                json=self._hot_payload("retry@example.com"),
+            )
+            self.assertEqual(r.status_code, 200)
+            lead_id = r.json()["id"]
+            job_id = r.json()["job_id"]
+
+            now = datetime.now(timezone.utc)
+            self.assertTrue(self.jobs_mod.run_once(now=now))
+            j1 = self.client.get(f"/api/jobs/{job_id}").json()
+            self.assertEqual(j1["status"], "pending")
+            self.assertEqual(j1["attempts"], 1)
+            self.assertIn("RuntimeError", j1["last_error"])
+            run_at_1 = datetime.fromisoformat(j1["run_at"])
+            self.assertGreater(run_at_1, now)
+
+            # Not due yet
+            self.assertFalse(self.jobs_mod.run_once(now=now))
+
+            # Due after backoff
+            self.assertTrue(self.jobs_mod.run_once(now=now + timedelta(hours=1)))
+            j2 = self.client.get(f"/api/jobs/{job_id}").json()
+            self.assertEqual(j2["status"], "succeeded")
+            self.assertEqual(j2["attempts"], 2)
+            self.assertIsNone(j2["last_error"])
+
+            leads = self.client.get("/api/leads").json()
+            target = next(item for item in leads if item["id"] == lead_id)
+            self.assertEqual(target["draft_source"], "ai")
+            self.assertEqual(target["generated_email_body"], "B")
+
+    def test_retries_exhausted_marks_failed(self):
+        with patch.dict(os.environ, {"JOB_MAX_ATTEMPTS": "2"}):
+            with patch.object(self.main_mod, "generate", side_effect=RuntimeError("down")):
+                r = self.client.post(
+                    "/api/leads/ingest",
+                    headers={"X-API-Key": self.api_key},
+                    json=self._hot_payload("fail@example.com"),
+                )
+                self.assertEqual(r.status_code, 200)
+                lead_id = r.json()["id"]
+                job_id = r.json()["job_id"]
+
+                now = datetime.now(timezone.utc)
+                self.assertTrue(self.jobs_mod.run_once(now=now))
+                self.assertTrue(self.jobs_mod.run_once(now=now + timedelta(hours=1)))
+                self.assertFalse(self.jobs_mod.run_once(now=now + timedelta(hours=2)))
+
+                j_fail = self.client.get(f"/api/jobs/{job_id}").json()
+                self.assertEqual(j_fail["status"], "failed")
+                self.assertEqual(j_fail["attempts"], 2)
+                self.assertIn("RuntimeError", j_fail["last_error"])
+
+                leads = self.client.get("/api/leads").json()
+                target = next(item for item in leads if item["id"] == lead_id)
+                self.assertIsNone(target["generated_email_body"])
+                self.assertEqual(target["status"], "new")
+
+    def test_pending_and_interrupted_jobs_resume_after_restart(self):
+        r1 = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json=self._hot_payload("restart1@example.com"),
+        )
+        r2 = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json=self._hot_payload("restart2@example.com"),
+        )
+        job_a = r1.json()["job_id"]
+        job_b = r2.json()["job_id"]
+        lead_a = r1.json()["id"]
+        lead_b = r2.json()["id"]
+
+        # Simulate a crash mid-run after claiming job A
+        claimed = self.jobs_mod.claim_next(datetime.now(timezone.utc))
+        self.assertEqual(claimed, job_a)
+
+        # Simulate app restart by disposing connections and starting a new worker
+        self.main_mod.engine.dispose()
+        worker = self.jobs_mod.Worker(poll_interval=0.05)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                ja = self.client.get(f"/api/jobs/{job_a}").json()
+                jb = self.client.get(f"/api/jobs/{job_b}").json()
+                if ja["status"] == "succeeded" and jb["status"] == "succeeded":
+                    break
+                time.sleep(0.05)
+        finally:
+            worker.stop()
+
+        ja = self.client.get(f"/api/jobs/{job_a}").json()
+        jb = self.client.get(f"/api/jobs/{job_b}").json()
+        self.assertEqual(ja["status"], "succeeded")
+        self.assertEqual(ja["attempts"], 2)
+        self.assertIsNone(ja["last_error"])
+        self.assertEqual(jb["status"], "succeeded")
+
+        leads = self.client.get("/api/leads").json()
+        by_id = {item["id"]: item for item in leads}
+        self.assertEqual(by_id[lead_a]["status"], "drafted")
+        self.assertEqual(by_id[lead_b]["status"], "drafted")
+
+    def test_reminder_job_scheduled_and_cancelled(self):
+        leads = self.client.get("/api/leads").json()
+        lead_id = leads[0]["id"]
+        gen = self.client.post(f"/api/leads/{lead_id}/generate-followup").json()
+        sent = self.client.post(
+            f"/api/leads/{lead_id}/send-followup",
+            json={"subject": gen["generated_email_subject"], "body": gen["generated_email_body"]},
+        ).json()
+
+        jobs_for_lead = self.client.get(f"/api/jobs?lead_id={lead_id}").json()
+        self.assertEqual(len(jobs_for_lead), 1)
+        rem_job = jobs_for_lead[0]
+        self.assertEqual(rem_job["type"], "process_reminder")
+        self.assertEqual(rem_job["status"], "pending")
+        self.assertEqual(
+            datetime.fromisoformat(rem_job["run_at"]),
+            datetime.fromisoformat(sent["followup_due_at"]),
+        )
+        self.assertFalse(self.jobs_mod.run_once(now=datetime.now(timezone.utc)))
+
+        self.assertEqual(self.client.post(f"/api/leads/{lead_id}/make-due-now").status_code, 200)
+        jobs_after_due = self.client.get(f"/api/jobs?lead_id={lead_id}").json()
+        self.assertEqual(len(jobs_after_due), 2)
+        by_status = {j["status"]: j for j in jobs_after_due}
+        self.assertIn("cancelled", by_status)
+        self.assertIn("pending", by_status)
+
+        self.assertEqual(self.jobs_mod.process_until_idle(), 1)
+        done_job = self.client.get(f"/api/jobs/{by_status['pending']['id']}").json()
+        self.assertEqual(done_job["status"], "succeeded")
+
+        updated_lead = next(item for item in self.client.get("/api/leads").json() if item["id"] == lead_id)
+        due_events = [a for a in updated_lead["activities"] if a.get("event") == "Follow-up due"]
+        self.assertEqual(len(due_events), 1)
+
+        # Moving a lead to Qualified cancels its pending reminder job
+        lead2_id = leads[1]["id"]
+        self.client.post(f"/api/leads/{lead2_id}/send-followup", json={"subject": "S", "body": "B"})
+        self.assertEqual(self.client.patch(f"/api/leads/{lead2_id}/stage", json={"stage": "Qualified"}).status_code, 200)
+        lead2_jobs = self.client.get(f"/api/jobs?lead_id={lead2_id}").json()
+        self.assertEqual(len(lead2_jobs), 1)
+        self.assertEqual(lead2_jobs[0]["status"], "cancelled")
 
 
 if __name__ == "__main__":

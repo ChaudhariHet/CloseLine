@@ -117,6 +117,37 @@ class Lead(Base):
         return d
 
 
+class Job(Base):
+    __tablename__ = "jobs"
+    id = Column(Integer, primary_key=True)
+    type = Column(String(40), nullable=False, index=True)
+    payload = Column(JSON, nullable=False, default=dict)
+    owner_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    lead_id = Column(Integer, index=True)
+    status = Column(String(16), nullable=False, default="pending", index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=5)
+    run_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    last_error = Column(Text)
+    locked_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    def public_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "type": self.type,
+            "status": self.status,
+            "attempts": self.attempts,
+            "max_attempts": self.max_attempts,
+            "lead_id": self.lead_id,
+            "run_at": _iso(self.run_at),
+            "last_error": self.last_error,
+            "created_at": _iso(self.created_at),
+            "updated_at": _iso(self.updated_at),
+        }
+
+
 def init_db(target_engine=None) -> None:
     """Create tables safely and apply idempotent column migrations for SQLite or PostgreSQL."""
     eng = target_engine or engine

@@ -38,6 +38,7 @@ CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (F
 - **3-day follow-up reminders**: Schedules a second follow-up 3 days after a simulated first send, exposes a **Follow-ups due** queue, stops reminders automatically when a lead moves to `Qualified` or `Closed`, and includes a **Demo: make due now** trigger.
 - **Lead stages and activity timeline**: Tracks `New`, `Contacted`, `Qualified`, and `Closed` stages (editable in the panel and filterable in lists) alongside a persisted per-lead activity timeline.
 - **Real database analytics**: Calculates counts by tier, stage, and source, waiting > 24h count, due reminders, and median capture-to-first-approved duration directly from SQLite or PostgreSQL.
+- **Database-backed job queue**: Persists background work in a SQL `jobs` table (`type`, `payload`, `owner_id`, `status`, `attempts`, `run_at`, `last_error`) processed by an in-process worker thread started with the app, with exponential backoff retries and recovery of pending/interrupted jobs on restart (no Redis, Celery, or external broker).
 - **Multi-user isolation and webhook ingestion**: Supports invite-code signup (`SIGNUP_CODE`), `bcrypt` password hashing, signed `HttpOnly` session cookies (`SECRET_KEY` / `SESSION_SECRET`), per-user `X-API-Key` webhook ingestion with key rotation, email deduplication per owner, CSV upload (up to 1 MB / 500 rows), **Try it live** testing, **Reset demo data** per account, sliding-window rate limits, daily AI draft caps, and dark/light themes.
 
 ## How Scoring Works
@@ -61,10 +62,10 @@ Scoring in [app/scoring.py](app/scoring.py) is deterministic and rule-based, not
 
 ## How Follow-Ups Work
 
-1. **First draft (`generate`)**: Hot inquiries ingested asynchronously (or any inquiry submitted with `draft_now=true` or manual **Generate draft**) call the Gemini API (`GEMINI_API_KEY`, model `GEMINI_MODEL`, default `gemini-3.5-flash-lite`) via [app/followup.py](app/followup.py).
-2. **Template fallback and quota cap**: If `GEMINI_API_KEY` is unset, the user's `DAILY_AI_DRAFT_LIMIT` is reached, or Gemini returns an error/rate limit, CloseLine falls back to a deterministic built-in template and records a safe error summary without logging keys or payloads.
+1. **First draft (`generate`)**: Hot inquiries ingested without `draft_now=true` enqueue a `draft_first` job in the `jobs` table within the same database transaction as the lead, and the worker thread drafts them in the background. Inquiries submitted with `draft_now=true` or manual **Generate draft** draft immediately via the Gemini API (`GEMINI_API_KEY`, model `GEMINI_MODEL`, default `gemini-3.5-flash-lite`) via [app/followup.py](app/followup.py).
+2. **Template fallback, quota cap, and job retries**: If `GEMINI_API_KEY` is unset, the user's `DAILY_AI_DRAFT_LIMIT` is reached, or Gemini returns an error/rate limit, CloseLine falls back to a deterministic built-in template immediately (not retried by the queue) and records a safe error summary without logging keys or payloads. Job retries with exponential backoff cover exceptions raised during job execution (such as transient database errors or a concurrent draft already in progress for that lead).
 3. **Source label and safety check**: Every saved draft stores `ai` or `template` and displays it above the editor. Before and during editing, `check_draft_safety` flags invented prices, percentages, or claims that the lead replied or opened an email.
-4. **Human approval (simulated)**: Editing and clicking **Approve and send (simulated)** marks the first email as `sent`, transitions stage `New` to `Contacted`, and schedules a second follow-up due 3 days later (unless the lead is `Qualified` or `Closed`).
+4. **Human approval (simulated) and reminders**: Editing and clicking **Approve and send (simulated)** marks the first email as `sent`, transitions stage `New` to `Contacted`, and schedules a `process_reminder` job in the `jobs` table due 3 days later (unless the lead is `Qualified` or `Closed`). When due, the worker records a `Follow-up due` event on the timeline; moving the lead to `Qualified` or `Closed`, or sending the second follow-up, cancels pending reminder jobs.
 5. **Second follow-up (`generate_second`)**: Once due (or triggered immediately with **Demo: make due now**), the user can generate, edit, and approve (simulated) a second email that references the first email without claiming the lead replied or opened it.
 
 ## Architecture
@@ -78,6 +79,8 @@ flowchart TD
     API --> Followup["Drafting & Safety Checks (app/followup.py)"]
     Followup -->|"HTTPS when GEMINI_API_KEY set"| Gemini["Google Gemini API"]
     API --> DB["SQLAlchemy ORM (app/db.py)"]
+    Worker["Job worker thread (app/jobs.py)"] -->|"Polls jobs table"| DB
+    Worker -->|"draft_first"| Followup
     DB -->|"Default local"| SQLite["SQLite (closeline.db)"]
     DB -->|"When DATABASE_URL set"| Postgres["PostgreSQL (psycopg)"]
 ```
@@ -86,6 +89,7 @@ flowchart TD
 | --- | --- |
 | Backend API | FastAPI, Pydantic, Uvicorn |
 | Auth & Rate Limiting | `bcrypt`, `itsdangerous`, in-memory sliding-window `RateLimiter` |
+| Background Jobs | SQL `jobs` table + in-process `threading` worker (polling, no Redis/broker) |
 | Database & ORM | SQLAlchemy 2, SQLite (default), PostgreSQL (`psycopg[binary]`) |
 | LLM Integration | Google Gemini REST API via `httpx` |
 | Frontend | No-build React 18, `htm`, Tailwind CSS via CDN (`static/landing.html`, `static/index.html`) |
@@ -128,6 +132,11 @@ Open `http://localhost:8000/` for the landing page and `http://localhost:8000/ap
 | `SECRET_KEY` | empty | Signing secret for session cookies (`SESSION_SECRET` is also accepted; ephemeral fallback if unset) |
 | `ENV` | `development` | Set to `production` to enable `Secure` session cookies and HSTS headers |
 | `DAILY_AI_DRAFT_LIMIT` | `20` | Maximum AI-generated drafts per user per UTC day before falling back to templates |
+| `JOB_WORKER_ENABLED` | `1` | Set to `0`/`false` to disable the in-process background job worker thread |
+| `JOB_POLL_SECONDS` | `1` | Polling interval in seconds for the job worker when idle |
+| `JOB_MAX_ATTEMPTS` | `5` | Maximum attempts before a failing job is marked `failed` |
+| `JOB_RETRY_BASE_SECONDS` | `5` | Base delay in seconds for exponential retry backoff |
+| `JOB_RETRY_MAX_SECONDS` | `300` | Maximum delay cap in seconds between job retries |
 
 ## Running Tests
 
@@ -135,7 +144,7 @@ Open `http://localhost:8000/` for the landing page and `http://localhost:8000/ap
 python -m pytest -v
 ```
 
-Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled or mocked `httpx` responses (no real AI calls).
+Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled or mocked `httpx` responses (no real AI calls), including queue retry/backoff, restart recovery, and reminder job scheduling tests.
 
 ## API Endpoints
 
@@ -161,6 +170,8 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 | `POST` | `/api/leads/{lead_id}/generate-second-followup` | Session cookie | Generates or regenerates the second follow-up email draft |
 | `POST` | `/api/leads/{lead_id}/send-second-followup` | Session cookie | Approves and records a simulated second send and clears the reminder |
 | `POST` | `/api/leads/{lead_id}/make-due-now` | Session cookie | Demo helper that sets a scheduled follow-up reminder as due immediately |
+| `GET` | `/api/jobs` | Session cookie | Lists the logged-in user's background jobs (filterable by `status` and `lead_id`) |
+| `GET` | `/api/jobs/{job_id}` | Session cookie | Returns status and retry metadata for one job owned by the logged-in user |
 | `POST` | `/api/demo/reset` | Session cookie | Deletes only the current user's leads and re-seeds 25 synthetic leads |
 
 ## What Is Simulated and Limitations
@@ -170,7 +181,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 - **Synthetic seed data**: Each new account and **Reset demo data** action seeds 25 synthetic leads with randomized attributes and capture times in the last 48 hours.
 - **Assumed scoring weights**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not calibrated from historical close data.
 - **AI drafts require human review**: Regex checks in `check_draft_safety` catch common pricing, percentage, and reply/open patterns, but are not exhaustive and cannot guarantee factual accuracy.
-- **Single-process limits and CDN assets**: Rate limits and concurrent Hot-lead draft locks live in process memory (single-worker assumption), and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
+- **Single-process worker, limits, and CDN assets**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE`, but startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent). In-memory sliding-window rate limits also assume a single process, and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
 
 ## Roadmap
 
