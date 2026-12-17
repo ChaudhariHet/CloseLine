@@ -1,11 +1,28 @@
 import os
 from datetime import datetime, timezone
-from sqlalchemy import create_engine, Column, Integer, String, Text, JSON, DateTime
+from sqlalchemy import create_engine, inspect, text, Column, ForeignKey, Integer, String, Text, JSON, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker
 from .scoring import next_action, score_breakdown, score_gap
 from .followup import check_draft_safety
 
-engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///closeline.db"), connect_args={"check_same_thread": False})
+
+def normalize_database_url(raw: str | None) -> str:
+    url = (raw or "").strip()
+    if not url:
+        return "sqlite:///closeline.db"
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
+DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL"))
+engine = (
+    create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+    if DATABASE_URL.startswith("sqlite")
+    else create_engine(DATABASE_URL, pool_pre_ping=True)
+)
 Session = sessionmaker(engine, expire_on_commit=False)
 Base = declarative_base()
 
@@ -16,9 +33,34 @@ def _iso(dt):
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.isoformat()
 
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    email = Column(String(254), unique=True, index=True, nullable=False)
+    password_hash = Column(String(255), nullable=False)
+    api_key_hash = Column(String(64), unique=True, index=True)
+    api_key_prefix = Column(String(16))
+    ai_drafts_date = Column(String(10))
+    ai_drafts_today = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    def public_dict(self, daily_limit: int) -> dict:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        used = self.ai_drafts_today if self.ai_drafts_date == today else 0
+        return {
+            "id": self.id,
+            "email": self.email,
+            "api_key_prefix": self.api_key_prefix,
+            "daily_ai_drafts_used": used,
+            "daily_ai_draft_limit": daily_limit,
+            "created_at": _iso(self.created_at),
+        }
+
+
 class Lead(Base):
     __tablename__ = "leads"
     id = Column(Integer, primary_key=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), index=True)
     full_name, email, company_name, industry, job_title, lead_source = (Column(String) for _ in range(6))
     company_size, website_visits, pricing_page_views, last_active_days, score = (Column(Integer) for _ in range(5))
     tier = Column(String)
@@ -73,3 +115,32 @@ class Lead(Base):
             timeline.append({"event": "Follow-up due", "detail": "Second follow-up reminder is due", "at": d["followup_due_at"]})
         d["activities"] = timeline
         return d
+
+
+def init_db(target_engine=None) -> None:
+    """Create tables safely and apply idempotent column migrations for SQLite or PostgreSQL."""
+    eng = target_engine or engine
+    Base.metadata.create_all(eng, checkfirst=True)
+    is_pg = eng.dialect.name == "postgresql"
+    dt_type = "TIMESTAMPTZ" if is_pg else "DATETIME"
+    migrations = {
+        "owner_id": "INTEGER",
+        "draft_source": "VARCHAR",
+        "stage": "VARCHAR DEFAULT 'New'",
+        "first_sent_at": dt_type,
+        "followup_due_at": dt_type,
+        "second_email_subject": "TEXT",
+        "second_email_body": "TEXT",
+        "second_draft_source": "VARCHAR",
+        "second_sent_at": dt_type,
+        "activities": "JSON",
+    }
+    with eng.begin() as conn:
+        existing = {col["name"] for col in inspect(conn).get_columns("leads")}
+        for col, col_type in migrations.items():
+            if col not in existing:
+                if is_pg:
+                    conn.execute(text(f"ALTER TABLE leads ADD COLUMN IF NOT EXISTS {col} {col_type}"))
+                else:
+                    conn.execute(text(f"ALTER TABLE leads ADD COLUMN {col} {col_type}"))
+        conn.execute(text("UPDATE leads SET stage = 'New' WHERE stage IS NULL"))

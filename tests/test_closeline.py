@@ -124,12 +124,17 @@ class TestDraftSafetyAndFallback(unittest.TestCase):
         )
         self.assertEqual(len(flags), 4)
 
-    def test_rate_limit_fallback_and_key_redaction(self):
+    def test_rate_limit_fallback_and_safe_logging(self):
         from app import followup
 
         fake_key = "test-secret-gemini-key-12345"
+        secret_user_body = "Lead email priya@acme.com private prompt details"
         req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent")
-        resp = httpx.Response(429, request=req, text=f"RESOURCE_EXHAUSTED quota for {fake_key}")
+        resp = httpx.Response(
+            429,
+            request=req,
+            json={"error": {"status": "RESOURCE_EXHAUSTED", "message": f"{secret_user_body} {fake_key}"}},
+        )
         err = httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp)
 
         lead = {
@@ -148,10 +153,13 @@ class TestDraftSafetyAndFallback(unittest.TestCase):
         self.assertIn("rate limit", (out.get("notice") or "").lower())
         joined_logs = "\n".join(cm.output)
         self.assertIn("429", joined_logs)
+        self.assertIn("RESOURCE_EXHAUSTED", joined_logs)
         self.assertNotIn(fake_key, joined_logs)
+        self.assertNotIn("priya@acme.com", joined_logs)
+        self.assertNotIn("private prompt details", joined_logs)
 
 
-class TestAPI(unittest.TestCase):
+class _IsolatedAppTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._tmpdir = tempfile.mkdtemp()
@@ -161,20 +169,25 @@ class TestAPI(unittest.TestCase):
             {
                 "DATABASE_URL": "sqlite:///" + cls._db_path.replace("\\", "/"),
                 "GEMINI_API_KEY": "",
+                "SIGNUP_CODE": "invite-secret",
+                "SESSION_SECRET": "test-session-secret-only",
+                "ENV": "development",
             },
         )
         cls._env_patch.start()
         import app.db
         import app.main
+        import app.security
 
+        importlib.reload(app.security)
         importlib.reload(app.db)
         importlib.reload(app.main)
         cls.main_mod = app.main
-        cls.client = TestClient(app.main.app)
+        cls.db_mod = app.db
+        cls.security_mod = app.security
 
     @classmethod
     def tearDownClass(cls):
-        cls.client.close()
         cls.main_mod.engine.dispose()
         cls._env_patch.stop()
         try:
@@ -184,8 +197,33 @@ class TestAPI(unittest.TestCase):
             pass
 
     def setUp(self):
-        r = self.client.post("/api/demo/reset")
+        self.security_mod.rate_limiter.reset()
+        with self.db_mod.Session() as s:
+            s.query(self.db_mod.Lead).delete()
+            s.query(self.db_mod.User).delete()
+            s.commit()
+
+    def _new_client(self):
+        return TestClient(self.main_mod.app)
+
+    def _signup(self, client, email="user@example.com", password="password123", invite_code="invite-secret"):
+        r = client.post(
+            "/api/auth/signup",
+            json={"email": email, "password": password, "invite_code": invite_code},
+        )
+        return r
+
+
+class TestAPI(_IsolatedAppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self._new_client()
+        r = self._signup(self.client, "owner@example.com")
         self.assertEqual(r.status_code, 200)
+        self.api_key = r.json()["api_key"]
+
+    def tearDown(self):
+        self.client.close()
 
     def test_pages_and_seed_data(self):
         self.assertEqual(self.client.get("/").status_code, 200)
@@ -215,7 +253,11 @@ class TestAPI(unittest.TestCase):
             }
         )
         with patch.object(self.main_mod, "generate", mock_gen):
-            r1 = self.client.post("/api/leads/ingest?draft_now=true", json=payload)
+            r1 = self.client.post(
+                "/api/leads/ingest?draft_now=true",
+                headers={"X-API-Key": self.api_key},
+                json=payload,
+            )
             self.assertEqual(r1.status_code, 200)
             d1 = r1.json()
             self.assertFalse(d1["duplicate"])
@@ -224,9 +266,9 @@ class TestAPI(unittest.TestCase):
             self.assertEqual(d1["draft_source"], "ai")
             self.assertEqual(mock_gen.call_count, 1)
 
-            # Submitting the same email with different case updates the existing lead instead of adding a duplicate
             r2 = self.client.post(
                 "/api/leads/ingest?draft_now=true",
+                headers={"X-API-Key": self.api_key},
                 json={**payload, "email": "PRIYA@example.com", "company_size": 1500},
             )
             self.assertEqual(r2.status_code, 200)
@@ -235,7 +277,6 @@ class TestAPI(unittest.TestCase):
             self.assertEqual(d2["id"], d1["id"])
             self.assertEqual(d2["score"], 97)
             self.assertEqual(len(self.client.get("/api/leads").json()), 26)
-            # Already drafted: no extra AI call on duplicate update
             self.assertEqual(mock_gen.call_count, 1)
 
     def test_csv_upload_dedupe_and_skip(self):
@@ -286,7 +327,6 @@ class TestAPI(unittest.TestCase):
         self.assertIsNotNone(sent2["second_sent_at"])
         self.assertFalse(sent2["followup_due"])
 
-        # Qualified stops reminders on a second sent lead
         lead2_id = self.client.get("/api/leads").json()[1]["id"]
         self.client.post(f"/api/leads/{lead2_id}/send-followup", json={"subject": "S", "body": "B"})
         qual = self.client.patch(f"/api/leads/{lead2_id}/stage", json={"stage": "Qualified"}).json()
@@ -299,6 +339,233 @@ class TestAPI(unittest.TestCase):
         self.assertIsNotNone(a1["median_capture_to_approved_minutes"])
         self.assertEqual(a1["by_stage"]["Contacted"], 1)
         self.assertEqual(a1["by_stage"]["Qualified"], 1)
+
+
+class TestMultiUserSecurityAndLimits(_IsolatedAppTestCase):
+    def test_signup_invite_code_bcrypt_cookie_and_logout(self):
+        c = self._new_client()
+        self.assertEqual(c.get("/api/leads").status_code, 401)
+        self.assertEqual(c.get("/api/analytics").status_code, 401)
+
+        with patch.dict(os.environ, {"SIGNUP_CODE": ""}):
+            self.assertEqual(self._signup(c, "nobody@example.com", invite_code="x").status_code, 503)
+
+        self.assertEqual(self._signup(c, "a@example.com", invite_code="wrong-code").status_code, 403)
+
+        with patch.dict(os.environ, {"ENV": "production"}):
+            c_prod = TestClient(self.main_mod.app, base_url="https://testserver")
+            res = self._signup(c_prod, "a@example.com", password="my-strong-password", invite_code="invite-secret")
+            self.assertEqual(res.status_code, 200)
+            cookie_hdr = res.headers.get("set-cookie", "").lower()
+            self.assertIn("httponly", cookie_hdr)
+            self.assertIn("samesite=lax", cookie_hdr)
+            self.assertIn("secure", cookie_hdr)
+            self.assertNotIn("password_hash", res.text)
+            self.assertNotIn("api_key_hash", res.text)
+
+            with self.db_mod.Session() as s:
+                u = s.query(self.db_mod.User).filter_by(email="a@example.com").first()
+                self.assertIsNotNone(u)
+                self.assertTrue(u.password_hash.startswith("$2"))
+                self.assertNotEqual(u.password_hash, "my-strong-password")
+
+            self.assertEqual(c_prod.get("/api/auth/me").status_code, 200)
+            self.assertEqual(c_prod.post("/api/auth/logout").status_code, 200)
+            self.assertEqual(c_prod.get("/api/auth/me").status_code, 401)
+            self.assertEqual(c_prod.get("/api/leads").status_code, 401)
+            c_prod.close()
+
+        bad_login = c.post("/api/auth/login", json={"email": "a@example.com", "password": "wrong"})
+        self.assertEqual(bad_login.status_code, 401)
+        ok_login = c.post("/api/auth/login", json={"email": "a@example.com", "password": "my-strong-password"})
+        self.assertEqual(ok_login.status_code, 200)
+        self.assertEqual(c.get("/api/auth/me").status_code, 200)
+        c.close()
+
+    def test_user_a_cannot_read_or_modify_user_b_leads(self):
+        client_a = self._new_client()
+        client_b = self._new_client()
+        ra = self._signup(client_a, "alpha@example.com")
+        rb = self._signup(client_b, "beta@example.com")
+        self.assertEqual(ra.status_code, 200)
+        self.assertEqual(rb.status_code, 200)
+        key_a = ra.json()["api_key"]
+        key_b = rb.json()["api_key"]
+
+        leads_a = client_a.get("/api/leads").json()
+        leads_b = client_b.get("/api/leads").json()
+        self.assertEqual(len(leads_a), 25)
+        self.assertEqual(len(leads_b), 25)
+        self.assertTrue({l["id"] for l in leads_a}.isdisjoint({l["id"] for l in leads_b}))
+
+        b_lead_id = leads_b[0]["id"]
+        self.assertEqual(client_a.post(f"/api/leads/{b_lead_id}/generate-followup").status_code, 404)
+        self.assertEqual(client_a.post(f"/api/leads/{b_lead_id}/send-followup", json={"subject": "S", "body": "B"}).status_code, 404)
+        self.assertEqual(client_a.patch(f"/api/leads/{b_lead_id}/stage", json={"stage": "Closed"}).status_code, 404)
+        self.assertEqual(client_a.post(f"/api/leads/{b_lead_id}/make-due-now").status_code, 404)
+        self.assertEqual(client_a.post(f"/api/leads/{b_lead_id}/generate-second-followup").status_code, 404)
+        self.assertEqual(client_a.post(f"/api/leads/{b_lead_id}/send-second-followup", json={"subject": "S", "body": "B"}).status_code, 404)
+
+        # Same lead email ingested for A and B stays isolated per owner
+        shared_lead = {
+            "full_name": "Shared Contact",
+            "email": "shared@company.com",
+            "company_name": "Shared Co",
+            "company_size": 300,
+            "industry": "SaaS",
+            "job_title": "VP Sales",
+        }
+        la = client_a.post("/api/leads/ingest", headers={"X-API-Key": key_a}, json=shared_lead).json()
+        lb = client_b.post("/api/leads/ingest", headers={"X-API-Key": key_b}, json=shared_lead).json()
+        self.assertFalse(la["duplicate"])
+        self.assertFalse(lb["duplicate"])
+        self.assertNotEqual(la["id"], lb["id"])
+
+        # Reset for A does not touch B's leads
+        self.assertEqual(client_a.post("/api/demo/reset").json()["count"], 25)
+        self.assertEqual(len(client_b.get("/api/leads").json()), 26)
+        client_a.close()
+        client_b.close()
+
+    def test_webhook_requires_valid_api_key_and_supports_rotation(self):
+        c = self._new_client()
+        r = self._signup(c, "hook@example.com")
+        old_key = r.json()["api_key"]
+        payload = {
+            "full_name": "Lead One",
+            "email": "lead1@example.com",
+            "company_name": "Acme",
+            "company_size": 100,
+            "industry": "SaaS",
+            "job_title": "Founder",
+        }
+        # Cookie session alone must NOT authenticate the webhook
+        self.assertEqual(c.post("/api/leads/ingest", json=payload).status_code, 401)
+        self.assertEqual(c.post("/api/leads/ingest", headers={"X-API-Key": "cl_invalid"}, json=payload).status_code, 401)
+        self.assertEqual(c.post("/api/leads/ingest", headers={"X-API-Key": old_key}, json=payload).status_code, 200)
+
+        rot = c.post("/api/auth/api-key/rotate")
+        self.assertEqual(rot.status_code, 200)
+        new_key = rot.json()["api_key"]
+        self.assertNotEqual(old_key, new_key)
+        self.assertEqual(c.post("/api/leads/ingest", headers={"X-API-Key": old_key}, json=payload).status_code, 401)
+        self.assertEqual(c.post("/api/leads/ingest", headers={"X-API-Key": new_key}, json=payload).status_code, 200)
+        c.close()
+
+    def test_rate_limits_csv_limits_field_limits_and_daily_ai_cap(self):
+        c = self._new_client()
+        r = self._signup(c, "limits@example.com")
+        api_key = r.json()["api_key"]
+        lead_id = c.get("/api/leads").json()[0]["id"]
+
+        # Field length limit
+        too_long = {
+            "full_name": "A" * 121,
+            "email": "long@example.com",
+            "company_name": "Acme",
+            "company_size": 100,
+            "industry": "SaaS",
+            "job_title": "VP",
+        }
+        self.assertEqual(c.post("/api/leads/try-live", json=too_long).status_code, 422)
+
+        # CSV > 1 MB rejected with 413
+        oversize_csv = b"full_name,email,company_name,company_size,industry,job_title\n" + (b"x" * (1024 * 1024 + 10))
+        self.assertEqual(
+            c.post("/api/leads/upload-csv", files={"file": ("big.csv", oversize_csv, "text/csv")}).status_code,
+            413,
+        )
+
+        # CSV > 500 rows rejected with 400
+        header = "full_name,email,company_name,company_size,industry,job_title\n"
+        row = "Priya,p@example.com,Acme,100,SaaS,VP\n"
+        too_many_rows = (header + row * 501).encode("utf-8")
+        self.assertEqual(
+            c.post("/api/leads/upload-csv", files={"file": ("many.csv", too_many_rows, "text/csv")}).status_code,
+            400,
+        )
+
+        # Daily AI draft cap falls back to template without calling Gemini
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key", "DAILY_AI_DRAFT_LIMIT": "2"}):
+            mock_resp = MagicMock()
+            mock_resp.raise_for_status = MagicMock()
+            mock_resp.json.return_value = {
+                "candidates": [{"content": {"parts": [{"text": '{"subject_line": "Hi", "email_body": "Body"}'}]}}]
+            }
+            with patch("app.followup.httpx.post", return_value=mock_resp) as m_post:
+                d1 = c.post(f"/api/leads/{lead_id}/generate-followup").json()
+                d2 = c.post(f"/api/leads/{lead_id}/generate-followup").json()
+                d3 = c.post(f"/api/leads/{lead_id}/generate-followup").json()
+                self.assertEqual(d1["draft_source"], "ai")
+                self.assertEqual(d2["draft_source"], "ai")
+                self.assertEqual(d3["draft_source"], "template")
+                self.assertIn("Daily AI draft limit", d3.get("draft_notice", ""))
+                self.assertEqual(m_post.call_count, 2)
+
+        # Rate limits on login, ingest, and AI draft
+        self.security_mod.rate_limiter.reset()
+        with patch.dict(os.environ, {"RATE_LIMIT_LOGIN": "2", "RATE_LIMIT_INGEST": "2", "RATE_LIMIT_AI_DRAFT": "2"}):
+            for _ in range(2):
+                self.assertEqual(c.post("/api/auth/login", json={"email": "limits@example.com", "password": "bad"}).status_code, 401)
+            self.assertEqual(c.post("/api/auth/login", json={"email": "limits@example.com", "password": "bad"}).status_code, 429)
+
+            ingest_payload = {
+                "full_name": "Web Lead",
+                "email": "w@example.com",
+                "company_name": "Acme",
+                "company_size": 50,
+                "industry": "SaaS",
+                "job_title": "VP",
+            }
+            for _ in range(2):
+                self.assertEqual(c.post("/api/leads/ingest", headers={"X-API-Key": api_key}, json=ingest_payload).status_code, 200)
+            self.assertEqual(c.post("/api/leads/ingest", headers={"X-API-Key": api_key}, json=ingest_payload).status_code, 429)
+
+            for _ in range(2):
+                self.assertEqual(c.post(f"/api/leads/{lead_id}/generate-followup").status_code, 200)
+            self.assertEqual(c.post(f"/api/leads/{lead_id}/generate-followup").status_code, 429)
+        c.close()
+
+    def test_security_headers_present(self):
+        c = self._new_client()
+        r = c.get("/")
+        self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r.headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(r.headers.get("Referrer-Policy"), "strict-origin-when-cross-origin")
+        self.assertIn("frame-ancestors 'none'", r.headers.get("Content-Security-Policy", ""))
+        self.assertIn("camera=()", r.headers.get("Permissions-Policy", ""))
+        c.close()
+
+    def test_health_endpoint_secret_key_idempotent_init_and_db_urls(self):
+        self.assertEqual(self.db_mod.normalize_database_url(None), "sqlite:///closeline.db")
+        self.assertEqual(self.db_mod.normalize_database_url("   "), "sqlite:///closeline.db")
+        self.assertEqual(self.db_mod.normalize_database_url("sqlite:///local.db"), "sqlite:///local.db")
+        self.assertEqual(
+            self.db_mod.normalize_database_url("postgres://u:p@host:5432/db"),
+            "postgresql+psycopg://u:p@host:5432/db",
+        )
+        self.assertEqual(
+            self.db_mod.normalize_database_url("postgresql://u:p@host:5432/db"),
+            "postgresql+psycopg://u:p@host:5432/db",
+        )
+        self.assertEqual(
+            self.db_mod.normalize_database_url("postgresql+psycopg://u:p@host:5432/db"),
+            "postgresql+psycopg://u:p@host:5432/db",
+        )
+
+        # init_db is safe to call repeatedly on startup
+        self.db_mod.init_db(self.db_mod.engine)
+        self.db_mod.init_db(self.db_mod.engine)
+
+        # SECRET_KEY works for signing sessions
+        with patch.dict(os.environ, {"SECRET_KEY": "render-secret-key", "SESSION_SECRET": ""}):
+            tok = self.security_mod.sign_session(99)
+            self.assertEqual(self.security_mod.verify_session(tok), 99)
+
+        with self._new_client() as c:
+            r = c.get("/health")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json(), {"status": "ok", "database": "sqlite"})
 
 
 if __name__ == "__main__":

@@ -1,0 +1,116 @@
+"""Authentication, password hashing, API key helpers, and sliding-window rate limiting."""
+import hashlib
+import hmac
+import os
+import secrets
+import threading
+import time
+from collections import defaultdict, deque
+
+import bcrypt
+from fastapi import HTTPException, Request
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+
+COOKIE_NAME = "closeline_session"
+SESSION_MAX_AGE = 60 * 60 * 24 * 7
+_EPHEMERAL_SECRET = secrets.token_urlsafe(32)
+
+
+def is_production() -> bool:
+    env = os.getenv("ENV", "").strip().lower()
+    secure = os.getenv("SECURE_COOKIES", "").strip().lower()
+    return env in ("prod", "production") or secure in ("1", "true", "yes")
+
+
+def get_session_secret() -> str:
+    val = os.getenv("SECRET_KEY", "").strip() or os.getenv("SESSION_SECRET", "").strip()
+    return val or _EPHEMERAL_SECRET
+
+
+def _serializer() -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(get_session_secret(), salt="closeline-session")
+
+
+def sign_session(user_id: int) -> str:
+    return _serializer().dumps({"uid": int(user_id)})
+
+
+def verify_session(token: str) -> int | None:
+    if not token:
+        return None
+    try:
+        data = _serializer().loads(token, max_age=SESSION_MAX_AGE)
+        uid = data.get("uid") if isinstance(data, dict) else None
+        return int(uid) if uid is not None else None
+    except (BadSignature, SignatureExpired, ValueError, TypeError):
+        return None
+
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(password: str, hashed: str) -> bool:
+    if not password or not hashed:
+        return False
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def verify_invite_code(code: str) -> bool:
+    expected = os.getenv("SIGNUP_CODE", "").strip()
+    if not expected:
+        raise HTTPException(503, "Signup is disabled: SIGNUP_CODE is not configured.")
+    return hmac.compare_digest((code or "").strip(), expected)
+
+
+def hash_api_key(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def generate_api_key() -> tuple[str, str, str]:
+    raw = "cl_" + secrets.token_urlsafe(32)
+    return raw, hash_api_key(raw), raw[:12]
+
+
+def env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+class RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+    def check(self, bucket: str, key: str, limit: int, window_seconds: int = 60) -> None:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            q = self._buckets[(bucket, key)]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                raise HTTPException(429, "Too many requests. Please try again shortly.")
+            q.append(now)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+rate_limiter = RateLimiter()

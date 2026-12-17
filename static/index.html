@@ -342,6 +342,13 @@
 
     function App() {
       const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || 'dark');
+      const [user, setUser] = useState(null);
+      const [authChecked, setAuthChecked] = useState(false);
+      const [authMode, setAuthMode] = useState('login');
+      const [authForm, setAuthForm] = useState({ email: '', password: '', invite_code: '' });
+      const [authError, setAuthError] = useState('');
+      const [showAccount, setShowAccount] = useState(false);
+      const [revealedKey, setRevealedKey] = useState('');
       const [leads, setLeads] = useState([]);
       const [analytics, setAnalytics] = useState(null);
       const [tab, setTab] = useState('queue');
@@ -380,18 +387,38 @@
         } catch (e) {}
       }
 
+      function handleUnauthorized() {
+        setUser(null);
+        setLeads([]);
+        setAnalytics(null);
+        setSel(null);
+        setShowAccount(false);
+        setConfirmReset(false);
+        setLiveRes(null);
+        setRevealedKey('');
+      }
+
       async function load() {
         setError('');
         try {
-          const [rLeads, rAnalytics] = await Promise.all([
+          const [rLeads, rAnalytics, rMe] = await Promise.all([
             fetch('/api/leads'),
-            fetch('/api/analytics')
+            fetch('/api/analytics'),
+            fetch('/api/auth/me')
           ]);
+          if (rLeads.status === 401 || rMe.status === 401) {
+            handleUnauthorized();
+            return;
+          }
           if (!rLeads.ok) throw new Error('Server returned ' + rLeads.status);
           const data = await rLeads.json();
           setLeads(data);
           if (rAnalytics.ok) {
             setAnalytics(await rAnalytics.json());
+          }
+          if (rMe.ok) {
+            const meData = await rMe.json();
+            if (meData && meData.user) setUser(meData.user);
           }
         } catch (e) {
           setError('Cannot load leads from the server. Check that the backend is running.');
@@ -400,9 +427,27 @@
         }
       }
 
-      useEffect(() => { load(); }, []);
+      useEffect(() => {
+        (async () => {
+          try {
+            const r = await fetch('/api/auth/me');
+            if (r.ok) {
+              const d = await r.json();
+              setUser(d.user);
+              await load();
+            } else {
+              setLoading(false);
+            }
+          } catch (e) {
+            setAuthError('Cannot reach the server. Check that the backend is running.');
+            setLoading(false);
+          } finally {
+            setAuthChecked(true);
+          }
+        })();
+      }, []);
 
-      const modalOpen = Boolean(sel) || confirmReset;
+      const modalOpen = Boolean(sel) || confirmReset || showAccount;
 
       useEffect(() => {
         if (!modalOpen) return;
@@ -413,6 +458,7 @@
         function onKey(e) {
           if (e.key === 'Escape') {
             if (confirmReset) setConfirmReset(false);
+            else if (showAccount) setShowAccount(false);
             else setSel(null);
           }
         }
@@ -422,7 +468,67 @@
           document.documentElement.style.overflow = prevHtml;
           window.removeEventListener('keydown', onKey);
         };
-      }, [modalOpen, confirmReset]);
+      }, [modalOpen, confirmReset, showAccount]);
+
+      async function submitAuth(e) {
+        e.preventDefault();
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        setAuthError('');
+        try {
+          const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+          const body = authMode === 'signup'
+            ? { email: authForm.email, password: authForm.password, invite_code: authForm.invite_code }
+            : { email: authForm.email, password: authForm.password };
+          const r = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            throw new Error(d.detail || 'Authentication failed.');
+          }
+          setUser(d.user);
+          if (d.api_key) {
+            setRevealedKey(d.api_key);
+          } else {
+            setRevealedKey('');
+          }
+          setAuthForm({ email: '', password: '', invite_code: '' });
+          setLoading(true);
+          await load();
+        } catch (err) {
+          setAuthError(err.message || 'Authentication failed.');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      }
+
+      async function handleLogout() {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await fetch('/api/auth/logout', { method: 'POST' });
+        } finally {
+          handleUnauthorized();
+          setStatusMsg('');
+          setError('');
+          busyRef.current = false;
+          setBusy(false);
+        }
+      }
+
+      async function rotateApiKey() {
+        const d = await post('/api/auth/api-key/rotate');
+        if (d && d.api_key) {
+          setRevealedKey(d.api_key);
+          setStatusMsg('Rotated webhook API key. Copy the new key now — it is shown only once.');
+        }
+      }
 
       async function request(method, url, opts = {}) {
         if (busyRef.current) return null;
@@ -432,6 +538,10 @@
         setStatusMsg('');
         try {
           const r = await fetch(url, { method, ...opts });
+          if (r.status === 401) {
+            handleUnauthorized();
+            return null;
+          }
           if (!r.ok) {
             let detail = 'Action failed. Check your input and server log.';
             try {
@@ -511,7 +621,7 @@
           pricing_page_views: Number(form.pricing_page_views),
           last_active_days: Number(form.last_active_days)
         };
-        const d = await post('/api/leads/ingest?draft_now=true', {
+        const d = await post('/api/leads/try-live?draft_now=true', {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
@@ -1129,7 +1239,7 @@
             <div class="space-y-1">
               <h1 class="text-3xl sm:text-4xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Try it live</h1>
               <p class="text-sm" style=${{ color: 'var(--muted)' }}>
-                Submit an inquiry to <code class="text-xs px-1.5 py-0.5 rounded" style=${{ backgroundColor: 'var(--chip-bg)', border: '1px solid var(--border)' }}>/api/leads/ingest</code> and inspect the score, reasons, and draft.
+                Submit a test inquiry via <code class="text-xs px-1.5 py-0.5 rounded" style=${{ backgroundColor: 'var(--chip-bg)', border: '1px solid var(--border)' }}>/api/leads/try-live</code> and inspect the score, reasons, and draft. External webhooks use <code class="text-xs px-1.5 py-0.5 rounded" style=${{ backgroundColor: 'var(--chip-bg)', border: '1px solid var(--border)' }}>/api/leads/ingest</code> with <code class="text-xs px-1.5 py-0.5 rounded" style=${{ backgroundColor: 'var(--chip-bg)', border: '1px solid var(--border)' }}>X-API-Key</code>.
               </p>
             </div>
 
@@ -1226,6 +1336,122 @@
         `;
       }
 
+      if (!authChecked) {
+        return h`
+          <div class="min-h-screen flex items-center justify-center p-6">
+            <div class="surface-card rounded-2xl px-6 py-4 text-sm" style=${{ color: 'var(--muted)' }}>
+              Checking session...
+            </div>
+          </div>
+        `;
+      }
+
+      if (!user) {
+        return h`
+          <div class="min-h-screen flex flex-col">
+            <header class="sticky top-4 z-30 px-4">
+              <nav aria-label="Authentication navigation" class="pill-nav mx-auto max-w-md rounded-full px-3 py-2 flex items-center justify-between gap-2 shadow-sm">
+                <a href="/" class="rounded-full px-3 py-1.5 text-sm font-semibold tracking-tight" style=${{ color: 'var(--text)' }}>
+                  CloseLine
+                </a>
+                <button
+                  type="button"
+                  onClick=${toggleTheme}
+                  class="rounded-full p-2 inline-flex items-center justify-center transition-colors"
+                  style=${{ color: 'var(--muted)' }}
+                  aria-label="Toggle color theme"
+                  aria-pressed=${String(theme === 'dark')}
+                  title="Toggle color theme"
+                >
+                  <${ThemeIcon} theme=${theme} />
+                </button>
+              </nav>
+            </header>
+
+            <main class="flex-1 flex items-center justify-center p-4 sm:p-6">
+              <div class="surface-card w-full max-w-md rounded-3xl p-6 sm:p-8 space-y-6 shadow-2xl">
+                <div class="space-y-1">
+                  <h1 class="text-2xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>
+                    ${authMode === 'login' ? 'Sign in to CloseLine' : 'Create your CloseLine account'}
+                  </h1>
+                  <p class="text-sm" style=${{ color: 'var(--muted)' }}>
+                    ${authMode === 'login'
+                      ? 'Each account has isolated leads, analytics, and webhook API keys.'
+                      : 'Requires an invite code. Your new workspace starts with 25 synthetic seed leads.'}
+                  </p>
+                </div>
+
+                <div class="flex rounded-full p-1 text-xs font-medium" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
+                  <button
+                    type="button"
+                    class="flex-1 rounded-full py-1.5 transition-colors"
+                    style=${authMode === 'login' ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' } : { color: 'var(--muted)' }}
+                    onClick=${() => { setAuthMode('login'); setAuthError(''); }}
+                  >
+                    Log in
+                  </button>
+                  <button
+                    type="button"
+                    class="flex-1 rounded-full py-1.5 transition-colors"
+                    style=${authMode === 'signup' ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' } : { color: 'var(--muted)' }}
+                    onClick=${() => { setAuthMode('signup'); setAuthError(''); }}
+                  >
+                    Sign up
+                  </button>
+                </div>
+
+                ${authError && h`
+                  <div role="alert" class="rounded-xl px-3.5 py-2.5 text-xs font-medium" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--text)', color: 'var(--text)' }}>
+                    ${authError}
+                  </div>
+                `}
+
+                <form onSubmit=${submitAuth} class="space-y-4 text-sm">
+                  <label class="block font-medium" style=${{ color: 'var(--text)' }}>Email
+                    <input
+                      required
+                      type="email"
+                      autoComplete="email"
+                      class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
+                      value=${authForm.email}
+                      onChange=${e => setAuthForm({ ...authForm, email: e.target.value })}
+                      placeholder="you@example.com"
+                    />
+                  </label>
+                  <label class="block font-medium" style=${{ color: 'var(--text)' }}>Password
+                    <input
+                      required
+                      type="password"
+                      minLength=${authMode === 'signup' ? 8 : 1}
+                      autoComplete=${authMode === 'signup' ? 'new-password' : 'current-password'}
+                      class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
+                      value=${authForm.password}
+                      onChange=${e => setAuthForm({ ...authForm, password: e.target.value })}
+                      placeholder=${authMode === 'signup' ? 'At least 8 characters' : 'Your password'}
+                    />
+                  </label>
+                  ${authMode === 'signup' && h`
+                    <label class="block font-medium" style=${{ color: 'var(--text)' }}>Invite code
+                      <input
+                        required
+                        type="text"
+                        class="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
+                        value=${authForm.invite_code}
+                        onChange=${e => setAuthForm({ ...authForm, invite_code: e.target.value })}
+                        placeholder="Enter SIGNUP_CODE"
+                      />
+                    </label>
+                  `}
+                  <button type="submit" class="btn-primary rounded-xl px-4 py-2.5 w-full text-sm font-semibold" disabled=${busy}>
+                    ${busy ? 'Please wait...' : authMode === 'login' ? 'Log in' : 'Create account'}
+                  </button>
+                </form>
+              </div>
+            </main>
+          </div>
+        `;
+      }
+
       return h`
         <div class="min-h-screen flex flex-col">
           <!-- Floating pill navbar -->
@@ -1258,21 +1484,54 @@
                 })}
               </div>
 
-              <button
-                type="button"
-                onClick=${toggleTheme}
-                class="rounded-full p-2 inline-flex items-center justify-center transition-colors"
-                style=${{ color: 'var(--muted)' }}
-                aria-label="Toggle color theme"
-                aria-pressed=${String(theme === 'dark')}
-                title="Toggle color theme"
-              >
-                <${ThemeIcon} theme=${theme} />
-              </button>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick=${() => setShowAccount(true)}
+                  class="btn-secondary rounded-full px-3 py-1 text-xs font-medium"
+                >
+                  API key
+                </button>
+                <button
+                  type="button"
+                  onClick=${handleLogout}
+                  disabled=${busy}
+                  class="rounded-full px-2.5 py-1 text-xs font-medium transition-colors"
+                  style=${{ color: 'var(--muted)' }}
+                >
+                  Log out
+                </button>
+                <button
+                  type="button"
+                  onClick=${toggleTheme}
+                  class="rounded-full p-2 inline-flex items-center justify-center transition-colors"
+                  style=${{ color: 'var(--muted)' }}
+                  aria-label="Toggle color theme"
+                  aria-pressed=${String(theme === 'dark')}
+                  title="Toggle color theme"
+                >
+                  <${ThemeIcon} theme=${theme} />
+                </button>
+              </div>
             </nav>
           </header>
 
           <main class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-12 space-y-6">
+            ${revealedKey && h`
+              <div role="status" class="surface-card rounded-2xl p-4 text-xs space-y-2" style=${{ borderColor: 'var(--text)' }}>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-semibold uppercase tracking-wider" style=${{ color: 'var(--text)' }}>
+                    Your webhook X-API-Key (shown once — copy now)
+                  </span>
+                  <button type="button" class="underline" style=${{ color: 'var(--muted)' }} onClick=${() => setRevealedKey('')}>
+                    Dismiss
+                  </button>
+                </div>
+                <code class="block rounded-xl p-2.5 break-all font-mono text-xs" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text)' }}>
+                  ${revealedKey}
+                </code>
+              </div>
+            `}
             ${error && h`
               <div role="alert" class="surface-card rounded-2xl px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-2">
                 <span style=${{ color: 'var(--text)' }}>${error}</span>
@@ -1311,6 +1570,51 @@
               Reset demo data
             </button>
           </footer>
+
+          ${showAccount && h`
+            <div class="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm" style=${{ backgroundColor: 'var(--backdrop)' }} onClick=${e => { if (e.target === e.currentTarget) setShowAccount(false); }}>
+              <div role="dialog" aria-modal="true" aria-label="Account and webhook API key" class="w-full max-w-lg rounded-2xl p-6 space-y-4 shadow-2xl border" style=${{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
+                <div class="flex items-center justify-between gap-2">
+                  <h2 class="text-lg font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Account &amp; Webhook API key</h2>
+                  <button type="button" class="btn-secondary rounded-full px-3 py-1 text-xs font-medium" onClick=${() => setShowAccount(false)}>
+                    Close
+                  </button>
+                </div>
+                <div class="space-y-2 text-sm">
+                  <div class="flex justify-between gap-2">
+                    <span style=${{ color: 'var(--muted)' }}>Signed in as</span>
+                    <span class="font-medium" style=${{ color: 'var(--text)' }}>${user.email}</span>
+                  </div>
+                  <div class="flex justify-between gap-2">
+                    <span style=${{ color: 'var(--muted)' }}>Daily AI drafts used</span>
+                    <span class="font-medium tabular-nums" style=${{ color: 'var(--text)' }}>${user.daily_ai_drafts_used} / ${user.daily_ai_draft_limit}</span>
+                  </div>
+                  <div class="flex justify-between gap-2">
+                    <span style=${{ color: 'var(--muted)' }}>API key prefix</span>
+                    <code class="text-xs px-2 py-0.5 rounded" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text)' }}>${user.api_key_prefix || '—'}...</code>
+                  </div>
+                </div>
+                ${revealedKey && h`
+                  <div class="space-y-1.5 text-xs">
+                    <div class="font-semibold" style=${{ color: 'var(--text)' }}>New API key (shown once):</div>
+                    <code class="block rounded-xl p-2.5 break-all font-mono" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text)' }}>${revealedKey}</code>
+                  </div>
+                `}
+                <div class="rounded-xl p-3 space-y-1.5 text-xs" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
+                  <div class="font-semibold" style=${{ color: 'var(--muted)' }}>Webhook ingest example</div>
+                  <pre class="overflow-x-auto font-mono" style=${{ color: 'var(--text)' }}>${`curl -X POST ${window.location.origin}/api/leads/ingest \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ${revealedKey || (user.api_key_prefix || 'cl_...') + '...'}" \\\n  -d '{"full_name":"Priya Nair","email":"priya@example.com","company_name":"Acme","company_size":500,"industry":"FinTech","job_title":"VP Marketing"}'`}</pre>
+                </div>
+                <div class="flex flex-wrap justify-between gap-2 pt-1">
+                  <button type="button" class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium" disabled=${busy} onClick=${rotateApiKey}>
+                    Rotate API key
+                  </button>
+                  <button type="button" class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick=${() => setShowAccount(false)}>
+                    Done
+                  </button>
+                </div>
+              </div>
+            </div>
+          `}
 
           ${confirmReset && h`
             <div class="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm" style=${{ backgroundColor: 'var(--backdrop)' }} onClick=${e => { if (e.target === e.currentTarget) setConfirmReset(false); }}>
