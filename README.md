@@ -14,6 +14,15 @@ CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (F
 
 ## Screenshots
 
+![CloseLine landing page in dark mode](docs/screenshots/landing-dark.png)
+*Dark-mode landing page with the headline "Know who to contact first, and what to say." and an example lead card (Priya Nair, 94/100 Hot, next action Call today) showing Fit 37/40, Intent 57/60, scoring reasons, and a simulated-approval template follow-up draft.*
+
+![CloseLine landing page in light mode](docs/screenshots/landing-light.png)
+*The same landing page in light mode, reached with the theme toggle in the top navigation bar, alongside the Open dashboard and See how it works buttons.*
+
+![CloseLine lead detail panel in dark mode](docs/screenshots/lead-panel.png)
+*Lead panel for Rohan Khan (72 Warm, next action Send industry example, stage New, waiting 1d 11h) with Fit 22/40 and Intent 50/60 breakdowns, a "What would raise this score" box (+3 points to reach Hot), and an editable template-sourced follow-up draft.*
+
 ![CloseLine Contact now queue in dark mode](docs/screenshots/queue.png)
 *Contact now queue showing 24 unsent leads ordered Hot-first then longest waiting, with 14 leads waiting over 24 hours highlighted in red, top scoring reasons, next actions, and Review draft controls.*
 
