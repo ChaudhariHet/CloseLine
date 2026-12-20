@@ -200,12 +200,26 @@ class EmailSend(Base):
     owner_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     lead_id = Column(Integer, ForeignKey("leads.id"), index=True, nullable=False)
     recipient_email = Column(String(254), index=True, nullable=False)
+    subject = Column(String(300))
     message_id = Column(String(255), index=True)
     provider = Column(String(32), nullable=False)
     mode = Column(String(16), nullable=False)
     sequence = Column(Integer, nullable=False, default=1)
     status = Column(String(32), nullable=False, default="sent")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    def public_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "lead_id": self.lead_id,
+            "recipient_email": self.recipient_email,
+            "subject": self.subject or "",
+            "provider": self.provider,
+            "mode": self.mode,
+            "sequence": self.sequence,
+            "status": self.status,
+            "created_at": _iso(self.created_at),
+        }
 
 
 def init_db(target_engine=None) -> None:
@@ -263,3 +277,11 @@ def init_db(target_engine=None) -> None:
                     else:
                         conn.execute(text(f"ALTER TABLE users ADD COLUMN {col} {col_type}"))
             conn.execute(text("UPDATE users SET emails_sent_today = 0 WHERE emails_sent_today IS NULL"))
+
+        if inspect(conn).has_table("email_sends"):
+            existing_sends = {col["name"] for col in inspect(conn).get_columns("email_sends")}
+            if "subject" not in existing_sends:
+                if is_pg:
+                    conn.execute(text("ALTER TABLE email_sends ADD COLUMN IF NOT EXISTS subject VARCHAR(300)"))
+                else:
+                    conn.execute(text("ALTER TABLE email_sends ADD COLUMN subject VARCHAR(300)"))

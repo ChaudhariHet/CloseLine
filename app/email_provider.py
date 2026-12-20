@@ -81,6 +81,7 @@ def email_mode_status() -> dict:
             "provider": "none",
             "ready": False,
             "missing": ["valid EMAIL_MODE (simulated, test, or live)"],
+            "webhook_enabled": bool(get_webhook_secret()),
         }
 
     if mode == "simulated":
@@ -90,6 +91,7 @@ def email_mode_status() -> dict:
             "provider": "simulated",
             "ready": True,
             "missing": [],
+            "webhook_enabled": bool(get_webhook_secret()),
         }
 
     missing: list[str] = []
@@ -115,6 +117,7 @@ def email_mode_status() -> dict:
         "provider": "brevo",
         "ready": len(missing) == 0,
         "missing": missing,
+        "webhook_enabled": bool(get_webhook_secret()),
     }
 
 
@@ -128,6 +131,7 @@ class EmailMessage:
     sender_email: str
     sender_name: str
     unsubscribe_url: str
+    reply_to_email: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
 
 
@@ -173,6 +177,8 @@ class BrevoEmailProvider(EmailProvider):
                 **msg.headers,
             },
         }
+        if msg.reply_to_email:
+            payload["replyTo"] = {"email": msg.reply_to_email}
         headers = {
             "api-key": self.api_key,
             "accept": "application/json",

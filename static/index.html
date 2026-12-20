@@ -374,6 +374,7 @@
       const [tier, setTier] = useState('All');
       const [stageFilter, setStageFilter] = useState('All');
       const [sel, setSel] = useState(null);
+      const [leadEmails, setLeadEmails] = useState([]);
       const [dueEdits, setDueEdits] = useState({});
       const [confirmReset, setConfirmReset] = useState(false);
 
@@ -407,6 +408,7 @@
         setClosingLead(null);
         setEmailConfig(DEFAULT_EMAIL_CONFIG);
         setSel(null);
+        setLeadEmails([]);
         setShowAccount(false);
         setConfirmReset(false);
         setLiveRes(null);
@@ -440,12 +442,44 @@
             if (meData && meData.user) setUser(meData.user);
             if (meData && meData.email) setEmailConfig(meData.email);
           }
+          if (sel && sel.id) {
+            await loadLeadEmails(sel.id);
+          }
         } catch (e) {
           setError('Cannot load leads from the server. Check that the backend is running.');
         } finally {
           setLoading(false);
         }
       }
+
+      async function loadLeadEmails(leadId) {
+        if (!leadId) {
+          setLeadEmails([]);
+          return;
+        }
+        try {
+          const r = await fetch(`/api/leads/${leadId}/emails`);
+          if (r.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          if (r.ok) {
+            setLeadEmails(await r.json());
+          } else {
+            setLeadEmails([]);
+          }
+        } catch (e) {
+          setLeadEmails([]);
+        }
+      }
+
+      useEffect(() => {
+        if (sel && sel.id && user) {
+          loadLeadEmails(sel.id);
+        } else {
+          setLeadEmails([]);
+        }
+      }, [sel ? sel.id : null, user ? user.id : null]);
 
       useEffect(() => {
         (async () => {
@@ -637,11 +671,15 @@
 
       function sendBlockedReason(lead) {
         if (!lead) return '';
-        if ((lead.consent_status || 'unknown') === 'opted_out') {
+        const consent = lead.consent_status || 'unknown';
+        if (consent === 'opted_out') {
           return 'Sending blocked: lead has opted out (consent_status is opted_out).';
         }
         if (lead.suppressed) {
           return `Sending blocked: address is on your suppression list (${lead.suppression_reason || 'suppressed'}).`;
+        }
+        if (emailConfig.mode === 'live' && consent !== 'opted_in') {
+          return `Sending blocked in Live mode: lead consent must be Opted in (currently ${consent === 'unknown' ? 'Unknown' : consent}).`;
         }
         return '';
       }
@@ -1145,6 +1183,9 @@
                             onChange=${e => setDraftField(l, 'body', e.target.value)}
                           ></textarea>
                         </label>
+                        <p class="text-xs" style=${{ color: 'var(--muted)' }}>
+                          Replies go to <strong style=${{ color: 'var(--text)' }}>${user.email}</strong>
+                        </p>
                         <div class="flex flex-wrap items-center gap-2.5">
                           <button
                             class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
@@ -2186,7 +2227,10 @@
                         ? 'Simulated mode: approving records status in the database without sending an actual email.'
                         : emailConfig.mode === 'test'
                           ? 'Test mode: sends via Brevo only to addresses in EMAIL_TEST_ALLOWLIST, with sender footer and unsubscribe link.'
-                          : 'Live mode: sends a real email via Brevo after you click Approve, with sender name, physical address, and unsubscribe link.'}
+                          : 'Live mode: sends a real email via Brevo after you click Approve (requires opted_in consent), with sender name, physical address, and unsubscribe link.'}
+                    </p>
+                    <p class="text-xs" style=${{ color: 'var(--muted)' }}>
+                      Replies go to <strong style=${{ color: 'var(--text)' }}>${user.email}</strong>
                     </p>
                     ${sendBlockedReason(sel) && h`
                       <div role="alert" class="rounded-xl p-3 text-xs font-medium" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--overdue-text)', color: 'var(--overdue-text)' }}>
@@ -2222,12 +2266,38 @@
                         });
                         if (d) {
                           setSel(d);
+                          await loadLeadEmails(d.id);
                           setStatusMsg(`Marked ${d.full_name} as sent (${d.send_mode || emailConfig.mode}).`);
                         }
                       }}
                     >
                       ${sendActionLabel(false, sel.status === 'sent')}
                     </button>
+                  </div>
+
+                  <div class="pt-4 border-t space-y-3" style=${{ borderColor: 'var(--border)' }}>
+                    <h3 class="text-xs font-semibold uppercase tracking-wider" style=${{ color: 'var(--muted)' }}>
+                      Email history
+                    </h3>
+                    ${(!leadEmails || leadEmails.length === 0) ? h`
+                      <p class="text-xs" style=${{ color: 'var(--muted)' }}>No emails sent to this lead yet.</p>
+                    ` : h`
+                      <ul class="space-y-2">
+                        ${leadEmails.map(item => h`
+                          <li key=${item.id} class="rounded-xl p-2.5 text-xs space-y-1" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                              <span class="font-semibold truncate" style=${{ color: 'var(--text)' }}>${item.subject || '(No subject)'}</span>
+                              <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                                ${item.status} · ${item.mode}
+                              </span>
+                            </div>
+                            <div class="tabular-nums" style=${{ color: 'var(--muted)' }}>
+                              ${item.created_at ? new Date(item.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
+                            </div>
+                          </li>
+                        `)}
+                      </ul>
+                    `}
                   </div>
 
                   <div class="pt-4 border-t space-y-3" style=${{ borderColor: 'var(--border)' }}>

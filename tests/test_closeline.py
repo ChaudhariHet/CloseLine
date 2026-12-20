@@ -1717,6 +1717,257 @@ class TestEmailSendingAndSafety(_IsolatedAppTestCase):
             except OSError:
                 pass
 
+    def test_live_mode_requires_opted_in_consent_while_test_mode_allows_unknown(self):
+        lead_unknown = self._create_lead("unknown@example.com", consent_status="unknown")
+        lead_opted_out = self._create_lead("out@example.com", consent_status="opted_out")
+        lead_opted_in = self._create_lead("in@example.com", consent_status="opted_in")
+
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.content = b'{"messageId": "<consent-msg-1>"}'
+        mock_resp.json.return_value = {"messageId": "<consent-msg-1>"}
+
+        live_env = {
+            "EMAIL_MODE": "live",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_SENDER_NAME": "CloseLine Team",
+            "EMAIL_PHYSICAL_ADDRESS": "123 Main St, Ahmedabad",
+            "EMAIL_WEBHOOK_SECRET": "whsec-test",
+        }
+        with patch.dict(os.environ, live_env):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp) as m_post:
+                r_unk = self.client.post(
+                    f"/api/leads/{lead_unknown['id']}/send-followup",
+                    json={"subject": "Hi", "body": "Body"},
+                )
+                self.assertEqual(r_unk.status_code, 400)
+                self.assertIn("opted_in", r_unk.json()["detail"].lower())
+
+                r_out = self.client.post(
+                    f"/api/leads/{lead_opted_out['id']}/send-followup",
+                    json={"subject": "Hi", "body": "Body"},
+                )
+                self.assertEqual(r_out.status_code, 400)
+                self.assertIn("opted out", r_out.json()["detail"].lower())
+                self.assertEqual(m_post.call_count, 0)
+
+                r_in = self.client.post(
+                    f"/api/leads/{lead_opted_in['id']}/send-followup",
+                    json={"subject": "Hi", "body": "Body"},
+                )
+                self.assertEqual(r_in.status_code, 200)
+                self.assertEqual(m_post.call_count, 1)
+
+        # Test mode keeps allowing unknown consent for allowlisted recipients, while blocking opted_out
+        test_env = {
+            "EMAIL_MODE": "test",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_TEST_ALLOWLIST": "unknown@example.com,out@example.com",
+        }
+        with patch.dict(os.environ, test_env):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp) as m_post:
+                r_t_unk = self.client.post(
+                    f"/api/leads/{lead_unknown['id']}/send-followup",
+                    json={"subject": "Test Hi", "body": "Body"},
+                )
+                self.assertEqual(r_t_unk.status_code, 200)
+                self.assertEqual(m_post.call_count, 1)
+
+                r_t_out = self.client.post(
+                    f"/api/leads/{lead_opted_out['id']}/send-followup",
+                    json={"subject": "Test Hi", "body": "Body"},
+                )
+                self.assertEqual(r_t_out.status_code, 400)
+                self.assertEqual(m_post.call_count, 1)
+
+    def test_reply_to_header_uses_logged_in_user_email_and_verified_sender_from(self):
+        lead = self._create_lead("replyto@example.com", consent_status="opted_in")
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.content = b'{"messageId": "<reply-msg-1>"}'
+        mock_resp.json.return_value = {"messageId": "<reply-msg-1>"}
+
+        live_env = {
+            "EMAIL_MODE": "live",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_SENDER_NAME": "CloseLine Team",
+            "EMAIL_PHYSICAL_ADDRESS": "123 Main St, Ahmedabad",
+            "EMAIL_WEBHOOK_SECRET": "whsec-test",
+        }
+        with patch.dict(os.environ, live_env):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp) as m_post:
+                r = self.client.post(
+                    f"/api/leads/{lead['id']}/send-followup",
+                    json={"subject": "Hello Priya", "body": "Checking in"},
+                )
+                self.assertEqual(r.status_code, 200)
+                payload = m_post.call_args.kwargs["json"]
+                self.assertEqual(payload["sender"]["email"], "hello@verified.example")
+                self.assertEqual(payload["replyTo"], {"email": "sender@example.com"})
+                self.assertNotIn("Reply-To", payload["headers"])
+
+        with open("static/index.html", encoding="utf-8") as fh:
+            ui_html = fh.read()
+        self.assertIn("Replies go to", ui_html)
+
+    def test_email_history_endpoint_and_legacy_email_sends_migration(self):
+        import hashlib
+        import hmac
+        import json
+        from sqlalchemy import create_engine, inspect, text
+
+        lead = self._create_lead("history@example.com", consent_status="opted_in")
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.content = b'{"messageId": "<hist-msg-1>"}'
+        mock_resp.json.return_value = {"messageId": "<hist-msg-1>"}
+
+        env = {
+            "EMAIL_MODE": "live",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_SENDER_NAME": "CloseLine Team",
+            "EMAIL_PHYSICAL_ADDRESS": "123 Main St, Ahmedabad",
+            "EMAIL_WEBHOOK_SECRET": "whsec-hist",
+        }
+        with patch.dict(os.environ, env):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp):
+                self.assertEqual(
+                    self.client.post(
+                        f"/api/leads/{lead['id']}/send-followup",
+                        json={"subject": "First subject", "body": "First body"},
+                    ).status_code,
+                    200,
+                )
+                mock_resp.content = b'{"messageId": "<hist-msg-2>"}'
+                mock_resp.json.return_value = {"messageId": "<hist-msg-2>"}
+                self.assertEqual(
+                    self.client.post(
+                        f"/api/leads/{lead['id']}/send-second-followup",
+                        json={"subject": "Second subject", "body": "Second body"},
+                    ).status_code,
+                    200,
+                )
+
+            delivered_body = json.dumps({
+                "event": "delivered",
+                "email": "history@example.com",
+                "message-id": "<hist-msg-1>",
+            }).encode("utf-8")
+            sig = hmac.new(b"whsec-hist", delivered_body, hashlib.sha256).hexdigest()
+            self.assertEqual(
+                self.client.post(
+                    "/api/webhooks/email/brevo",
+                    content=delivered_body,
+                    headers={"Content-Type": "application/json", "X-CloseLine-Signature": sig},
+                ).status_code,
+                200,
+            )
+
+        hist_r = self.client.get(f"/api/leads/{lead['id']}/emails")
+        self.assertEqual(hist_r.status_code, 200)
+        hist = hist_r.json()
+        self.assertEqual(len(hist), 2)
+        by_subj = {item["subject"]: item for item in hist}
+        self.assertEqual(by_subj["First subject"]["status"], "delivered")
+        self.assertEqual(by_subj["Second subject"]["status"], "sent")
+        self.assertIsNotNone(by_subj["First subject"]["created_at"])
+
+        # Unauthenticated gets 401; second user gets 404
+        anon = self._new_client()
+        self.assertEqual(anon.get(f"/api/leads/{lead['id']}/emails").status_code, 401)
+        anon.close()
+
+        other = self._new_client()
+        self.assertEqual(self._signup(other, "other_hist@example.com").status_code, 200)
+        self.assertEqual(other.get(f"/api/leads/{lead['id']}/emails").status_code, 404)
+        other.close()
+
+        # Legacy email_sends table missing subject column migrates safely
+        tmp_dir = tempfile.mkdtemp()
+        legacy_path = os.path.join(tmp_dir, "legacy_sends.db")
+        eng = create_engine("sqlite:///" + legacy_path.replace("\\", "/"))
+        try:
+            with eng.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE leads (
+                            id INTEGER PRIMARY KEY,
+                            full_name VARCHAR,
+                            email VARCHAR,
+                            status VARCHAR,
+                            created_at DATETIME
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE email_sends (
+                            id INTEGER PRIMARY KEY,
+                            owner_id INTEGER NOT NULL,
+                            lead_id INTEGER NOT NULL,
+                            recipient_email VARCHAR(254) NOT NULL,
+                            message_id VARCHAR(255),
+                            provider VARCHAR(32) NOT NULL,
+                            mode VARCHAR(16) NOT NULL,
+                            sequence INTEGER NOT NULL,
+                            status VARCHAR(32) NOT NULL,
+                            created_at DATETIME NOT NULL
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO email_sends
+                            (id, owner_id, lead_id, recipient_email, message_id, provider, mode, sequence, status, created_at)
+                        VALUES (1, 1, 1, 'old@example.com', 'm1', 'brevo', 'live', 1, 'sent', '2026-01-01 00:00:00')
+                        """
+                    )
+                )
+
+            self.db_mod.init_db(eng)
+            cols = {c["name"] for c in inspect(eng).get_columns("email_sends")}
+            self.assertIn("subject", cols)
+            with eng.connect() as conn:
+                row = conn.execute(text("SELECT recipient_email, status, subject FROM email_sends WHERE id = 1")).fetchone()
+            self.assertEqual(row[0], "old@example.com")
+            self.assertEqual(row[1], "sent")
+            self.assertIsNone(row[2])
+        finally:
+            eng.dispose()
+            try:
+                os.remove(legacy_path)
+                os.rmdir(tmp_dir)
+            except OSError:
+                pass
+
+    def test_webhook_disabled_unless_secret_set(self):
+        lead = self._create_lead("nodeliver@example.com", consent_status="opted_in")
+        self.assertEqual(
+            self.client.post(f"/api/leads/{lead['id']}/send-followup", json={"subject": "Hi", "body": "Body"}).status_code,
+            200,
+        )
+        for empty_secret in ("", "   "):
+            with patch.dict(os.environ, {"EMAIL_WEBHOOK_SECRET": empty_secret}):
+                r = self.client.post(
+                    "/api/webhooks/email/brevo",
+                    json={"event": "hard_bounce", "email": "nodeliver@example.com"},
+                )
+                self.assertEqual(r.status_code, 503)
+                self.assertIn("disabled", r.json()["detail"].lower())
+
+        self.assertEqual(self.client.get("/api/suppressions").json(), [])
+        updated = next(item for item in self.client.get("/api/leads").json() if item["id"] == lead["id"])
+        self.assertFalse(any(a["event"] == "Email bounced" for a in updated["activities"]))
+
 
 if __name__ == "__main__":
     unittest.main()

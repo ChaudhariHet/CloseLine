@@ -327,11 +327,17 @@ def _dispatch_approved_email(
         raise HTTPException(503, str(exc))
 
     status = email_provider.email_mode_status()
-    if mode == "live" and not status["ready"]:
-        raise HTTPException(
-            503,
-            f"Live email mode cannot send until required settings are configured: {', '.join(status['missing'])}.",
-        )
+    if mode == "live":
+        if not status["ready"]:
+            raise HTTPException(
+                503,
+                f"Live email mode cannot send until required settings are configured: {', '.join(status['missing'])}.",
+            )
+        if (lead.consent_status or "unknown") != "opted_in":
+            raise HTTPException(
+                400,
+                f"Cannot send email in live mode: lead consent_status must be opted_in (currently {lead.consent_status or 'unknown'}).",
+            )
     if mode == "test":
         if not status["ready"]:
             raise HTTPException(
@@ -362,6 +368,7 @@ def _dispatch_approved_email(
         sender_email=sender_email,
         sender_name=sender_name,
         unsubscribe_url=unsub_url,
+        reply_to_email=user.email,
     )
     provider = email_provider.get_provider(mode)
     try:
@@ -375,6 +382,7 @@ def _dispatch_approved_email(
             owner_id=user.id,
             lead_id=lead.id,
             recipient_email=clean_email,
+            subject=subject,
             message_id=result.message_id,
             provider=result.provider,
             mode=result.mode,
@@ -660,6 +668,19 @@ def list_suppressions(user: User = Depends(require_user)):
             s.query(Suppression)
             .filter(Suppression.owner_id == user.id)
             .order_by(Suppression.created_at.desc())
+            .all()
+        )
+        return [r.public_dict() for r in rows]
+
+
+@app.get("/api/leads/{lead_id}/emails")
+def lead_email_history(lead_id: int, user: User = Depends(require_user)):
+    with Session() as s:
+        lead = find(s, lead_id, user.id)
+        rows = (
+            s.query(EmailSend)
+            .filter(EmailSend.owner_id == user.id, EmailSend.lead_id == lead.id)
+            .order_by(EmailSend.created_at.desc(), EmailSend.id.desc())
             .all()
         )
         return [r.public_dict() for r in rows]
@@ -1224,7 +1245,7 @@ async def unsubscribe_confirm(request: Request, token: str = ""):
 @app.post("/api/webhooks/email/brevo")
 async def brevo_webhook(request: Request):
     if not email_provider.get_webhook_secret():
-        raise HTTPException(503, "Webhook secret is not configured.")
+        raise HTTPException(503, "Email webhook endpoint is disabled until EMAIL_WEBHOOK_SECRET is set.")
     raw_body = await request.body()
     sig = request.headers.get("X-CloseLine-Signature") or request.headers.get("X-Brevo-Signature")
     if not email_provider.verify_webhook_signature(raw_body, sig):
