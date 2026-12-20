@@ -2487,7 +2487,10 @@ class TestViteFrontendServing(_IsolatedAppTestCase):
         import re
 
         dist_index = self.main_mod.FRONTEND_DIST_DIR / "index.html"
-        self.assertTrue(dist_index.is_file(), "frontend/dist/index.html must be built before running this test")
+        if not dist_index.is_file():
+            self.skipTest(
+                "frontend/dist/index.html not found; build the frontend first (cd frontend && npm ci && npm run build)."
+            )
 
         with self._new_client() as c:
             landing = c.get("/")

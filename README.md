@@ -175,11 +175,17 @@ If `frontend/dist/index.html` is not present locally, `GET /app` falls back to `
 
 ## Running Tests
 
+Build the frontend first if you want the Vite bundle serving test to run (otherwise that test skips itself when `frontend/dist/index.html` is absent):
+
 ```bash
+cd frontend
+npm ci
+npm run build
+cd ..
 python -m pytest -v
 ```
 
-Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled or mocked `httpx` responses (no real AI calls or real emails), including queue retry/backoff, restart recovery, reminder jobs, outcomes/calibration, consent blocking, suppression, unsubscribe token validation, allowlist, daily send cap, and webhook signature verification tests.
+Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled or mocked `httpx` responses (no real AI calls or real emails), including queue retry/backoff, restart recovery, reminder jobs, outcomes/calibration, consent blocking, suppression, unsubscribe token validation, allowlist, daily send cap, webhook signature verification, and Vite build serving tests.
 
 ## API Endpoints
 
