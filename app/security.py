@@ -13,6 +13,7 @@ from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 COOKIE_NAME = "closeline_session"
 SESSION_MAX_AGE = 60 * 60 * 24 * 7
+UNSUBSCRIBE_DEFAULT_MAX_AGE = 60 * 60 * 24 * 30
 _EPHEMERAL_SECRET = secrets.token_urlsafe(32)
 
 
@@ -44,6 +45,42 @@ def verify_session(token: str) -> int | None:
         return int(uid) if uid is not None else None
     except (BadSignature, SignatureExpired, ValueError, TypeError):
         return None
+
+
+def _unsubscribe_serializer() -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(get_session_secret(), salt="closeline-unsubscribe")
+
+
+def sign_unsubscribe_token(owner_id: int, email: str, lead_id: int | None = None) -> str:
+    return _unsubscribe_serializer().dumps({
+        "uid": int(owner_id),
+        "email": email.strip().lower(),
+        "lid": int(lead_id) if lead_id is not None else None,
+    })
+
+
+def verify_unsubscribe_token(token: str, max_age: int | None = None) -> tuple[dict | None, str | None]:
+    if not token:
+        return None, "invalid"
+    age = max_age if max_age is not None else env_int("UNSUBSCRIBE_TOKEN_MAX_AGE_SECONDS", UNSUBSCRIBE_DEFAULT_MAX_AGE)
+    try:
+        data = _unsubscribe_serializer().loads(token, max_age=age)
+        if not isinstance(data, dict):
+            return None, "invalid"
+        uid = data.get("uid")
+        email = data.get("email")
+        lid = data.get("lid")
+        if uid is None or not isinstance(email, str) or not email.strip():
+            return None, "invalid"
+        return {
+            "uid": int(uid),
+            "email": email.strip().lower(),
+            "lid": int(lid) if lid is not None else None,
+        }, None
+    except SignatureExpired:
+        return None, "expired"
+    except (BadSignature, ValueError, TypeError):
+        return None, "invalid"
 
 
 def hash_password(password: str) -> str:

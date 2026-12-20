@@ -35,7 +35,8 @@ CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (F
 - **Fit and Intent breakdown**: Displays Firmographic Fit (out of 40) and Behavioural Intent (out of 60) as separate bars with point-by-point scoring reasons, plus **What would raise this score** guidance for Warm and Cold leads.
 - **Rule-based next actions**: Assigns `Call today` (Hot), `Send industry example` (Warm), or `Add to nurture list` (Cold).
 - **Follow-up drafting and safety review**: Generates first replies and 3-day second follow-ups via Google Gemini with automatic fallback to built-in templates, labels each draft's source (`ai` or `template`), and flags monetary figures, percentages, or replied/opened claims for human review.
-- **3-day follow-up reminders**: Schedules a second follow-up 3 days after a simulated first send, exposes a **Follow-ups due** queue, stops reminders automatically when a lead moves to `Qualified` or `Closed`, and includes a **Demo: make due now** trigger.
+- **3-day follow-up reminders**: Schedules a second follow-up 3 days after an approved first send, exposes a **Follow-ups due** queue, stops reminders automatically when a lead moves to `Qualified`, `Closed`, or `opted_out`, and includes a **Demo: make due now** trigger.
+- **Mode-gated email sending (Brevo HTTP API)**: Behind `EMAIL_MODE=simulated|test|live` (default `simulated`), sends only after human approval through a generic `EmailProvider` interface with a Brevo HTTP-API implementation. Includes per-lead `consent_status` (`unknown`, `opted_in`, `opted_out`), a per-user suppression list, signed expiring unsubscribe tokens with a public `/unsubscribe` page, sender name and physical address footers from env, signed delivery/bounce webhooks, a per-user daily send cap, `EMAIL_TEST_ALLOWLIST` enforcement in `test` mode, and required-config preflight checks in `live` mode. The UI always shows the current mode and matches Approve button labels to it.
 - **Lead stages and activity timeline**: Tracks `New`, `Contacted`, `Qualified`, and `Closed` stages (editable in the panel and filterable in lists) alongside a persisted per-lead activity timeline.
 - **Real database analytics**: Calculates counts by tier, stage, and source, waiting > 24h count, due reminders, and median capture-to-first-approved duration directly from SQLite or PostgreSQL.
 - **Outcomes and scoring calibration**: Requires a `won`/`lost` outcome and reason when moving a lead to `Closed`, provides an owner-scoped **Outcomes** view with conversion rates by tier, source, and each scoring reason, and shows an advisory-only calibration report only once at least 50 closed, non-synthetic leads exist (seeded demo and sample leads are marked synthetic and excluded; scoring weights are never changed automatically).
@@ -66,8 +67,8 @@ Scoring in [app/scoring.py](app/scoring.py) is deterministic and rule-based, not
 1. **First draft (`generate`)**: Hot inquiries ingested without `draft_now=true` enqueue a `draft_first` job in the `jobs` table within the same database transaction as the lead, and the worker thread drafts them in the background. Inquiries submitted with `draft_now=true` or manual **Generate draft** draft immediately via the Gemini API (`GEMINI_API_KEY`, model `GEMINI_MODEL`, default `gemini-3.5-flash-lite`) via [app/followup.py](app/followup.py).
 2. **Template fallback, quota cap, and job retries**: If `GEMINI_API_KEY` is unset, the user's `DAILY_AI_DRAFT_LIMIT` is reached, or Gemini returns an error/rate limit, CloseLine falls back to a deterministic built-in template immediately (not retried by the queue) and records a safe error summary without logging keys or payloads. Job retries with exponential backoff cover exceptions raised during job execution (such as transient database errors or a concurrent draft already in progress for that lead).
 3. **Source label and safety check**: Every saved draft stores `ai` or `template` and displays it above the editor. Before and during editing, `check_draft_safety` flags invented prices, percentages, or claims that the lead replied or opened an email.
-4. **Human approval (simulated) and reminders**: Editing and clicking **Approve and send (simulated)** marks the first email as `sent`, transitions stage `New` to `Contacted`, and schedules a `process_reminder` job in the `jobs` table due 3 days later (unless the lead is `Qualified` or `Closed`). When due, the worker records a `Follow-up due` event on the timeline; moving the lead to `Qualified` or `Closed`, or sending the second follow-up, cancels pending reminder jobs.
-5. **Second follow-up (`generate_second`)**: Once due (or triggered immediately with **Demo: make due now**), the user can generate, edit, and approve (simulated) a second email that references the first email without claiming the lead replied or opened it.
+4. **Human approval, email sending, and reminders**: Editing and clicking **Approve and send (`simulated` / `test` / `live`)** never runs automatically — sending happens only after a person clicks Approve. Before sending, CloseLine checks `consent_status != opted_out`, the owner's suppression list, mode-specific config/allowlist rules, and the per-user daily send cap, then appends the configured sender name, physical address, and a signed expiring `/unsubscribe` link. On success, stage `New` transitions to `Contacted` and a `process_reminder` job is scheduled due 3 days later (unless `Qualified`, `Closed`, or `opted_out`). Moving to `Qualified`, `Closed`, or `opted_out`, unsubscribing, bouncing, or sending the second follow-up cancels pending reminder jobs.
+5. **Second follow-up (`generate_second`)**: Once due (or triggered immediately with **Demo: make due now**), the user can generate, edit, and approve a second email under the same mode, consent, suppression, and cap checks.
 
 ## Architecture
 
@@ -79,6 +80,9 @@ flowchart TD
     API --> Scoring["Rule-Based Scoring (app/scoring.py)"]
     API --> Followup["Drafting & Safety Checks (app/followup.py)"]
     Followup -->|"HTTPS when GEMINI_API_KEY set"| Gemini["Google Gemini API"]
+    API --> Email["EmailProvider & Brevo (app/email_provider.py)"]
+    Email -->|"HTTPS in test/live mode"| Brevo["Brevo SMTP HTTP API"]
+    Brevo -->|"Signed delivery/bounce webhook"| API
     API --> DB["SQLAlchemy ORM (app/db.py)"]
     Worker["Job worker thread (app/jobs.py)"] -->|"Polls jobs table"| DB
     Worker -->|"draft_first"| Followup
@@ -93,6 +97,7 @@ flowchart TD
 | Background Jobs | SQL `jobs` table + in-process `threading` worker (polling, no Redis/broker) |
 | Database & ORM | SQLAlchemy 2, SQLite (default), PostgreSQL (`psycopg[binary]`) |
 | LLM Integration | Google Gemini REST API via `httpx` |
+| Email Delivery | Generic `EmailProvider` ABC + Brevo HTTP API via `httpx` (`EMAIL_MODE=simulated|test|live`) |
 | Frontend | No-build React 18, `htm`, Tailwind CSS via CDN (`static/landing.html`, `static/index.html`) |
 | Testing & Deployment | `pytest`, `TestClient`, `Dockerfile`, `render.yaml` |
 
@@ -133,6 +138,16 @@ Open `http://localhost:8000/` for the landing page and `http://localhost:8000/ap
 | `SECRET_KEY` | empty | Signing secret for session cookies (`SESSION_SECRET` is also accepted; ephemeral fallback if unset) |
 | `ENV` | `development` | Set to `production` to enable `Secure` session cookies and HSTS headers |
 | `DAILY_AI_DRAFT_LIMIT` | `20` | Maximum AI-generated drafts per user per UTC day before falling back to templates |
+| `EMAIL_MODE` | `simulated` | Email delivery mode: `simulated`, `test`, or `live` |
+| `BREVO_API_KEY` | empty | Brevo API key used in `test` and `live` modes (real sending requires a verified sender in Brevo) |
+| `EMAIL_SENDER_EMAIL` | empty | Verified sender email address required in `test` and `live` modes |
+| `EMAIL_SENDER_NAME` | empty | Sender display name included in footer; required in `live` mode |
+| `EMAIL_PHYSICAL_ADDRESS` | empty | Physical postal address included in footer; required in `live` mode |
+| `EMAIL_TEST_ALLOWLIST` | empty | Comma/space-separated recipient allowlist required in `test` mode |
+| `EMAIL_WEBHOOK_SECRET` | empty | HMAC-SHA256 secret for `POST /api/webhooks/email/brevo`; required in `live` mode |
+| `DAILY_EMAIL_SEND_LIMIT` | `50` | Maximum approved sends per user per UTC day |
+| `PUBLIC_BASE_URL` | empty | Base URL used to build `/unsubscribe?token=...` links (falls back to request base URL) |
+| `UNSUBSCRIBE_TOKEN_MAX_AGE_SECONDS` | `2592000` (30 days) | Expiry window in seconds for signed unsubscribe tokens |
 | `JOB_WORKER_ENABLED` | `1` | Set to `0`/`false` to disable the in-process background job worker thread |
 | `JOB_POLL_SECONDS` | `1` | Polling interval in seconds for the job worker when idle |
 | `JOB_MAX_ATTEMPTS` | `5` | Maximum attempts before a failing job is marked `failed` (capped at `20`) |
@@ -146,7 +161,7 @@ Open `http://localhost:8000/` for the landing page and `http://localhost:8000/ap
 python -m pytest -v
 ```
 
-Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled or mocked `httpx` responses (no real AI calls), including queue retry/backoff, restart recovery, and reminder job scheduling tests.
+Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temporary SQLite database with `GEMINI_API_KEY` disabled or mocked `httpx` responses (no real AI calls or real emails), including queue retry/backoff, restart recovery, reminder jobs, outcomes/calibration, consent blocking, suppression, unsubscribe token validation, allowlist, daily send cap, and webhook signature verification tests.
 
 ## API Endpoints
 
@@ -168,10 +183,14 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 | `POST` | `/api/leads/sample` | Session cookie | Generates and stores one synthetic sample lead |
 | `POST` | `/api/leads/upload-csv` | Session cookie | Imports and deduplicates leads from a CSV (max 1 MB, 500 rows) |
 | `POST` | `/api/leads/{lead_id}/generate-followup` | Session cookie | Generates or regenerates the first email draft |
-| `POST` | `/api/leads/{lead_id}/send-followup` | Session cookie | Approves and records a simulated first send, sets stage/3-day reminder |
+| `POST` | `/api/leads/{lead_id}/send-followup` | Session cookie | Approves and sends the first follow-up per `EMAIL_MODE` (checks consent, suppression, allowlist, live config, daily cap) |
 | `PATCH` | `/api/leads/{lead_id}/stage` | Session cookie | Updates lead stage (`New`, `Contacted`, `Qualified`, `Closed`); requires `outcome` (`won`/`lost`) and `outcome_reason` when moving to `Closed` |
+| `PATCH` | `/api/leads/{lead_id}/consent` | Session cookie | Updates lead `consent_status` (`unknown`, `opted_in`, `opted_out`); `opted_out` stops reminders and blocks sending |
+| `GET` | `/api/suppressions` | Session cookie | Lists email addresses on the logged-in user's suppression list |
 | `POST` | `/api/leads/{lead_id}/generate-second-followup` | Session cookie | Generates or regenerates the second follow-up email draft |
-| `POST` | `/api/leads/{lead_id}/send-second-followup` | Session cookie | Approves and records a simulated second send and clears the reminder |
+| `POST` | `/api/leads/{lead_id}/send-second-followup` | Session cookie | Approves and sends the second follow-up per `EMAIL_MODE` and clears the reminder |
+| `GET` / `POST` | `/unsubscribe` | Public (signed token) | Expiring signed unsubscribe confirmation page that suppresses the address and marks matching leads `opted_out` |
+| `POST` | `/api/webhooks/email/brevo` | HMAC-SHA256 signature | Records `delivered` and bounce/spam/unsubscribe events on lead timelines and adds bounces/unsubscribes to the suppression list |
 | `POST` | `/api/leads/{lead_id}/make-due-now` | Session cookie | Demo helper that sets a scheduled follow-up reminder as due immediately |
 | `GET` | `/api/jobs` | Session cookie | Lists the logged-in user's background jobs (filterable by `status` and `lead_id`) |
 | `GET` | `/api/jobs/{job_id}` | Session cookie | Returns status and retry metadata for one job owned by the logged-in user |
@@ -179,7 +198,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 
 ## What Is Simulated and Limitations
 
-- **Simulated email sending**: Approving a first or second draft records timestamps, status, and timeline events in the database only; no real email is delivered.
+- **Email sending modes and compliance caveat**: Default `EMAIL_MODE=simulated` records approvals in the database only; no email leaves the system. Real sending (`test` or `live`) uses Brevo's HTTP API and **requires a verified sender in Brevo** (plus `EMAIL_TEST_ALLOWLIST` in `test` mode, and `EMAIL_SENDER_NAME`, `EMAIL_PHYSICAL_ADDRESS`, and `EMAIL_WEBHOOK_SECRET` in `live` mode). Although CloseLine includes consent tracking, unsubscribe links, physical address footers, and suppression lists, **CloseLine is not described or certified as legally compliant** with CAN-SPAM, GDPR, DPDP, or any other messaging regulation — you are responsible for verifying lawful basis, sender authentication (SPF/DKIM/DMARC), and regulatory requirements before sending real emails.
 - **Simulated behaviour signals**: **Try it live** fields (`website_visits`, `pricing_page_views`, `last_active_days`) are entered manually rather than collected from live web analytics.
 - **Synthetic seed data**: Each new account and **Reset demo data** action seeds 25 synthetic leads with randomized attributes and capture times in the last 48 hours.
 - **Assumed scoring weights (not trained)**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not trained on historical close data. The **Outcomes** calibration report is strictly advisory, requires at least 50 closed non-synthetic leads before suggesting adjustments, warns that small samples are unreliable, excludes seeded demo/sample leads, and never changes weights automatically.
@@ -189,7 +208,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 ## Roadmap
 
 - Company-level workspaces with shared team queues and role-based permissions.
-- Real email delivery (SMTP or transactional provider) with bounce and unsubscribe handling.
+- Additional email providers beyond Brevo and custom sender domain verification tooling.
 - Bidirectional CRM integrations to sync leads, stages, and approved activity logs.
 - Human-reviewed scoring weight profiles and A/B validation once sufficient real outcome data accumulates.
 

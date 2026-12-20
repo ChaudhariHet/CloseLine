@@ -351,8 +351,18 @@
       const [revealedKey, setRevealedKey] = useState('');
       const [leads, setLeads] = useState([]);
       const [analytics, setAnalytics] = useState(null);
+      const DEFAULT_EMAIL_CONFIG = {
+        mode: 'simulated',
+        mode_label: 'Simulated',
+        provider: 'simulated',
+        ready: true,
+        missing: [],
+        daily_sends_used: 0,
+        daily_send_limit: 50
+      };
       const [outcomes, setOutcomes] = useState(null);
       const [closingLead, setClosingLead] = useState(null);
+      const [emailConfig, setEmailConfig] = useState(DEFAULT_EMAIL_CONFIG);
       const [tab, setTab] = useState('queue');
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState('');
@@ -395,6 +405,7 @@
         setAnalytics(null);
         setOutcomes(null);
         setClosingLead(null);
+        setEmailConfig(DEFAULT_EMAIL_CONFIG);
         setSel(null);
         setShowAccount(false);
         setConfirmReset(false);
@@ -427,6 +438,7 @@
           if (rMe.ok) {
             const meData = await rMe.json();
             if (meData && meData.user) setUser(meData.user);
+            if (meData && meData.email) setEmailConfig(meData.email);
           }
         } catch (e) {
           setError('Cannot load leads from the server. Check that the backend is running.');
@@ -442,6 +454,7 @@
             if (r.ok) {
               const d = await r.json();
               setUser(d.user);
+              if (d.email) setEmailConfig(d.email);
               await load();
             } else {
               setLoading(false);
@@ -500,6 +513,7 @@
             throw new Error(d.detail || 'Authentication failed.');
           }
           setUser(d.user);
+          if (d.email) setEmailConfig(d.email);
           if (d.api_key) {
             setRevealedKey(d.api_key);
           } else {
@@ -618,6 +632,35 @@
           setClosingLead(null);
           if (sel && sel.id === leadId) setSel(d);
           setStatusMsg(`Closed ${d.full_name} as ${d.outcome} (${d.outcome_reason}). Follow-up reminders stopped.`);
+        }
+      }
+
+      function sendBlockedReason(lead) {
+        if (!lead) return '';
+        if ((lead.consent_status || 'unknown') === 'opted_out') {
+          return 'Sending blocked: lead has opted out (consent_status is opted_out).';
+        }
+        if (lead.suppressed) {
+          return `Sending blocked: address is on your suppression list (${lead.suppression_reason || 'suppressed'}).`;
+        }
+        return '';
+      }
+
+      function sendActionLabel(isSecond, isAlreadySent) {
+        const modeTag = emailConfig.mode || 'simulated';
+        if (isSecond) return `Approve and send 2nd email (${modeTag})`;
+        return isAlreadySent ? `Sent (${modeTag})` : `Approve and send (${modeTag})`;
+      }
+
+      async function changeConsent(leadId, nextConsent) {
+        const d = await request('PATCH', `/api/leads/${leadId}/consent`, {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ consent_status: nextConsent })
+        });
+        if (d) {
+          if (sel && sel.id === leadId) setSel(d);
+          const extra = nextConsent === 'opted_out' ? ' Sending is now blocked and reminders stopped.' : '';
+          setStatusMsg(`Updated ${d.full_name} consent to ${d.consent_status}.${extra}`);
         }
       }
 
@@ -1118,7 +1161,7 @@
                           </button>
                           <button
                             class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold"
-                            disabled=${busy || !draft.body.trim()}
+                            disabled=${busy || !draft.body.trim() || Boolean(sendBlockedReason(l))}
                             onClick=${async () => {
                               const d = await post(`/api/leads/${l.id}/send-second-followup`, {
                                 headers: { 'Content-Type': 'application/json' },
@@ -1126,13 +1169,16 @@
                               });
                               if (d) {
                                 setDueEdits(prev => { const n = { ...prev }; delete n[l.id]; return n; });
-                                setStatusMsg(`Approved and sent 2nd follow-up for ${d.full_name} (simulated).`);
+                                setStatusMsg(`Approved and sent 2nd follow-up for ${d.full_name} (${d.send_mode || emailConfig.mode}).`);
                               }
                             }}
                           >
-                            Approve and send 2nd email (simulated)
+                            ${sendActionLabel(true, false)}
                           </button>
                         </div>
+                        ${sendBlockedReason(l) && h`
+                          <p class="text-xs font-medium" style=${{ color: 'var(--overdue-text)' }}>${sendBlockedReason(l)}</p>
+                        `}
                       </div>
                     </div>
                   `;
@@ -1752,6 +1798,15 @@
               </div>
 
               <div class="flex items-center gap-1.5">
+                <span
+                  class="rounded-full px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                  style=${emailConfig.ready
+                    ? { backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }
+                    : { backgroundColor: 'var(--bg)', color: 'var(--overdue-text)', border: '1px solid var(--overdue-text)' }}
+                  title=${emailConfig.ready ? `Email mode: ${emailConfig.mode_label}` : `Missing: ${(emailConfig.missing || []).join(', ')}`}
+                >
+                  Email: ${emailConfig.mode_label}
+                </span>
                 <button
                   type="button"
                   onClick=${() => setShowAccount(true)}
@@ -1784,6 +1839,16 @@
           </header>
 
           <main class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-12 space-y-6">
+            ${!emailConfig.ready && h`
+              <div role="alert" class="surface-card rounded-2xl px-4 py-3 text-xs space-y-1" style=${{ borderColor: 'var(--overdue-text)' }}>
+                <div class="font-semibold" style=${{ color: 'var(--overdue-text)' }}>
+                  ${emailConfig.mode_label} email mode is not ready to send
+                </div>
+                <p style=${{ color: 'var(--muted)' }}>
+                  Missing required environment setting(s): <code class="font-mono">${(emailConfig.missing || []).join(', ')}</code>.
+                </p>
+              </div>
+            `}
             ${revealedKey && h`
               <div role="status" class="surface-card rounded-2xl p-4 text-xs space-y-2" style=${{ borderColor: 'var(--text)' }}>
                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1828,7 +1893,7 @@
           </main>
 
           <footer class="max-w-6xl w-full mx-auto px-4 sm:px-6 pb-8 text-xs flex flex-wrap items-center justify-between gap-3" style=${{ color: 'var(--muted)' }}>
-            <span>Local SQLite demo · Synthetic lead data · Email sending is simulated</span>
+            <span>Email mode: ${emailConfig.mode_label} · Seeded demo leads are synthetic · Sends require human approval</span>
             <button
               type="button"
               class="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
@@ -1856,6 +1921,14 @@
                   <div class="flex justify-between gap-2">
                     <span style=${{ color: 'var(--muted)' }}>Daily AI drafts used</span>
                     <span class="font-medium tabular-nums" style=${{ color: 'var(--text)' }}>${user.daily_ai_drafts_used} / ${user.daily_ai_draft_limit}</span>
+                  </div>
+                  <div class="flex justify-between gap-2">
+                    <span style=${{ color: 'var(--muted)' }}>Email mode</span>
+                    <span class="font-medium" style=${{ color: 'var(--text)' }}>${emailConfig.mode_label} (${emailConfig.provider})</span>
+                  </div>
+                  <div class="flex justify-between gap-2">
+                    <span style=${{ color: 'var(--muted)' }}>Daily emails sent</span>
+                    <span class="font-medium tabular-nums" style=${{ color: 'var(--text)' }}>${emailConfig.daily_sends_used} / ${emailConfig.daily_send_limit}</span>
                   </div>
                   <div class="flex justify-between gap-2">
                     <span style=${{ color: 'var(--muted)' }}>API key prefix</span>
@@ -1992,6 +2065,20 @@
                           ${STAGES.map(st => h`<option key=${st} value=${st}>${st}</option>`)}
                         </select>
                       </label>
+                      <label class="inline-flex items-center gap-1.5" style=${{ color: 'var(--muted)' }}>
+                        <span>Consent:</span>
+                        <select
+                          aria-label="Consent status"
+                          class="input-field rounded-full px-2.5 py-0.5 text-xs font-medium"
+                          value=${sel.consent_status || 'unknown'}
+                          disabled=${busy}
+                          onChange=${e => changeConsent(sel.id, e.target.value)}
+                        >
+                          <option value="unknown">Unknown</option>
+                          <option value="opted_in">Opted in</option>
+                          <option value="opted_out">Opted out</option>
+                        </select>
+                      </label>
                       ${renderWaitCell(sel)}
                       ${sel.is_synthetic && h`
                         <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--muted)', border: '1px solid var(--border)' }}>
@@ -2095,8 +2182,17 @@
                       ></textarea>
                     </label>
                     <p class="text-xs" style=${{ color: 'var(--muted)' }}>
-                      Simulated send: approving records status in SQLite without sending an actual email.
+                      ${emailConfig.mode === 'simulated'
+                        ? 'Simulated mode: approving records status in the database without sending an actual email.'
+                        : emailConfig.mode === 'test'
+                          ? 'Test mode: sends via Brevo only to addresses in EMAIL_TEST_ALLOWLIST, with sender footer and unsubscribe link.'
+                          : 'Live mode: sends a real email via Brevo after you click Approve, with sender name, physical address, and unsubscribe link.'}
                     </p>
+                    ${sendBlockedReason(sel) && h`
+                      <div role="alert" class="rounded-xl p-3 text-xs font-medium" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--overdue-text)', color: 'var(--overdue-text)' }}>
+                        ${sendBlockedReason(sel)}
+                      </div>
+                    `}
                   </div>
 
                   <div class="flex flex-wrap gap-2.5 pt-1">
@@ -2115,7 +2211,7 @@
                     </button>
                     <button
                       class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold"
-                      disabled=${busy || !sel.generated_email_body}
+                      disabled=${busy || !sel.generated_email_body || Boolean(sendBlockedReason(sel))}
                       onClick=${async () => {
                         const d = await post(`/api/leads/${sel.id}/send-followup`, {
                           headers: { 'Content-Type': 'application/json' },
@@ -2126,11 +2222,11 @@
                         });
                         if (d) {
                           setSel(d);
-                          setStatusMsg(`Marked ${d.full_name} as sent (simulated).`);
+                          setStatusMsg(`Marked ${d.full_name} as sent (${d.send_mode || emailConfig.mode}).`);
                         }
                       }}
                     >
-                      ${sel.status === 'sent' ? 'Sent (simulated)' : 'Approve and send (simulated)'}
+                      ${sendActionLabel(false, sel.status === 'sent')}
                     </button>
                   </div>
 

@@ -1,13 +1,13 @@
-import csv, hmac, io, os, random, statistics, threading, uuid
+import csv, hmac, html, io, os, random, statistics, threading, uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, text
-from .db import Base, engine, init_db, Session, Lead, User, Job, _iso
-from . import jobs
+from .db import Base, engine, init_db, Session, Lead, User, Job, Suppression, EmailSend, _iso
+from . import email_provider, jobs
 from .scoring import (
     SCORING_SIGNALS,
     build_calibration_report,
@@ -27,9 +27,11 @@ from .security import (
     is_production,
     rate_limiter,
     sign_session,
+    sign_unsubscribe_token,
     verify_invite_code,
     verify_password,
     verify_session,
+    verify_unsubscribe_token,
 )
 
 MAX_CSV_BYTES = 1024 * 1024
@@ -48,6 +50,7 @@ class LeadIn(BaseModel):
     website_visits: int = Field(0, ge=0, le=100_000)
     pricing_page_views: int = Field(0, ge=0, le=100_000)
     last_active_days: int = Field(0, ge=0, le=36_500)
+    consent_status: Literal["unknown", "opted_in", "opted_out"] = "unknown"
 
 
 class Draft(BaseModel):
@@ -59,6 +62,10 @@ class StageUpdate(BaseModel):
     stage: Literal["New", "Contacted", "Qualified", "Closed"]
     outcome: Literal["won", "lost"] | None = None
     outcome_reason: str | None = Field(default=None, max_length=300)
+
+
+class ConsentUpdate(BaseModel):
+    consent_status: Literal["unknown", "opted_in", "opted_out"]
 
 
 class SignupIn(BaseModel):
@@ -231,6 +238,152 @@ def add_activity(lead, event, detail, at=None):
     items = list(lead.activities or [])
     items.append({"event": event, "detail": detail, "at": ts})
     lead.activities = items
+
+
+def _add_suppression(s, owner_id: int, email: str, reason: str, detail: str | None = None) -> None:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return
+    existing = (
+        s.query(Suppression)
+        .filter(Suppression.owner_id == owner_id, Suppression.email == clean_email)
+        .first()
+    )
+    if existing:
+        existing.reason = reason
+        if detail is not None:
+            existing.detail = detail
+    else:
+        s.add(Suppression(owner_id=owner_id, email=clean_email, reason=reason, detail=detail))
+
+
+def _lead_dict_with_suppression(s, lead: Lead, suppressed_map: dict[str, str] | None = None) -> dict:
+    d = lead.dict()
+    clean_email = (lead.email or "").strip().lower()
+    if suppressed_map is not None:
+        reason = suppressed_map.get(clean_email)
+    else:
+        row = (
+            s.query(Suppression.reason)
+            .filter(Suppression.owner_id == lead.owner_id, Suppression.email == clean_email)
+            .first()
+        )
+        reason = row[0] if row else None
+    d["suppressed"] = bool(reason)
+    d["suppression_reason"] = reason
+    return d
+
+
+def _user_email_status(user: User) -> dict:
+    status = email_provider.email_mode_status()
+    pub = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20), email_provider.get_daily_send_limit())
+    status["daily_sends_used"] = pub["daily_email_sends_used"]
+    status["daily_send_limit"] = pub["daily_email_send_limit"]
+    return status
+
+
+def _consume_email_send_quota(s, owner_id: int) -> tuple[bool, int]:
+    limit = email_provider.get_daily_send_limit()
+    user = s.get(User, owner_id)
+    if not user:
+        return False, limit
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if user.emails_sent_date != today:
+        user.emails_sent_date = today
+        user.emails_sent_today = 0
+    if user.emails_sent_today >= limit:
+        return False, limit
+    user.emails_sent_today += 1
+    return True, limit
+
+
+def _dispatch_approved_email(
+    s,
+    user: User,
+    lead: Lead,
+    subject: str,
+    body: str,
+    request: Request,
+    sequence: int,
+) -> email_provider.SendResult:
+    if (lead.consent_status or "unknown") == "opted_out":
+        raise HTTPException(400, "Cannot send email: this lead has opted out (consent_status is opted_out).")
+
+    clean_email = (lead.email or "").strip().lower()
+    supp = (
+        s.query(Suppression)
+        .filter(Suppression.owner_id == user.id, Suppression.email == clean_email)
+        .first()
+    )
+    if supp:
+        raise HTTPException(
+            400,
+            f"Cannot send email: {lead.email} is on your suppression list ({supp.reason}).",
+        )
+
+    try:
+        mode = email_provider.get_email_mode()
+    except email_provider.EmailConfigError as exc:
+        raise HTTPException(503, str(exc))
+
+    status = email_provider.email_mode_status()
+    if mode == "live" and not status["ready"]:
+        raise HTTPException(
+            503,
+            f"Live email mode cannot send until required settings are configured: {', '.join(status['missing'])}.",
+        )
+    if mode == "test":
+        if not status["ready"]:
+            raise HTTPException(
+                503,
+                f"Test email mode requires: {', '.join(status['missing'])}.",
+            )
+        if clean_email not in email_provider.get_test_allowlist():
+            raise HTTPException(400, "Test mode only sends to addresses listed in EMAIL_TEST_ALLOWLIST.")
+
+    allowed, limit = _consume_email_send_quota(s, user.id)
+    if not allowed:
+        raise HTTPException(429, f"Daily email send limit ({limit}/day) reached.")
+
+    token = sign_unsubscribe_token(user.id, clean_email, lead.id)
+    base_url = email_provider.get_public_base_url(str(request.base_url))
+    unsub_url = f"{base_url}/unsubscribe?token={token}"
+    sender_name = email_provider.get_sender_name() or "CloseLine"
+    sender_email = email_provider.get_sender_email() or "noreply@example.com"
+    physical_address = email_provider.get_physical_address() or "(Physical address not configured)"
+    text_body, html_body = email_provider.format_email_bodies(body, sender_name, physical_address, unsub_url)
+
+    msg = email_provider.EmailMessage(
+        to_email=clean_email,
+        to_name=lead.full_name or clean_email,
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+        sender_email=sender_email,
+        sender_name=sender_name,
+        unsubscribe_url=unsub_url,
+    )
+    provider = email_provider.get_provider(mode)
+    try:
+        result = provider.send(msg)
+    except email_provider.EmailDeliveryError as exc:
+        s.rollback()
+        raise HTTPException(502, str(exc))
+
+    s.add(
+        EmailSend(
+            owner_id=user.id,
+            lead_id=lead.id,
+            recipient_email=clean_email,
+            message_id=result.message_id,
+            provider=result.provider,
+            mode=result.mode,
+            sequence=sequence,
+            status="sent",
+        )
+    )
+    lead.last_message_id = result.message_id
+    return result
 
 
 def consume_ai_quota(s, owner_id: int) -> tuple[bool, str | None]:
@@ -439,10 +592,11 @@ def signup(body: SignupIn, request: Request, response: Response):
         s.add(user)
         s.commit()
         user_id = user.id
-        user_out = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20))
+        user_out = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20), email_provider.get_daily_send_limit())
+        email_out = _user_email_status(user)
     seed_demo_leads(owner_id=user_id)
     _set_session_cookie(response, user_id)
-    return {"user": user_out, "api_key": raw_key}
+    return {"user": user_out, "email": email_out, "api_key": raw_key}
 
 
 @app.post("/api/auth/login")
@@ -454,9 +608,10 @@ def login(body: LoginIn, request: Request, response: Response):
         if not user or not verify_password(body.password, user.password_hash):
             raise HTTPException(401, "Invalid email or password.")
         user_id = user.id
-        user_out = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20))
+        user_out = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20), email_provider.get_daily_send_limit())
+        email_out = _user_email_status(user)
     _set_session_cookie(response, user_id)
-    return {"user": user_out}
+    return {"user": user_out, "email": email_out}
 
 
 @app.post("/api/auth/logout")
@@ -467,7 +622,10 @@ def logout(response: Response):
 
 @app.get("/api/auth/me")
 def me(user: User = Depends(require_user)):
-    return {"user": user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20))}
+    return {
+        "user": user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20), email_provider.get_daily_send_limit()),
+        "email": _user_email_status(user),
+    }
 
 
 @app.post("/api/auth/api-key/rotate")
@@ -487,7 +645,24 @@ def rotate_api_key(request: Request, user: User = Depends(require_user)):
 @app.get("/api/leads")
 def leads(user: User = Depends(require_user)):
     with Session() as s:
-        return [l.dict() for l in s.query(Lead).filter(Lead.owner_id == user.id).order_by(Lead.score.desc())]
+        suppressed_map = {
+            r.email: r.reason
+            for r in s.query(Suppression).filter(Suppression.owner_id == user.id).all()
+        }
+        rows = s.query(Lead).filter(Lead.owner_id == user.id).order_by(Lead.score.desc()).all()
+        return [_lead_dict_with_suppression(s, l, suppressed_map) for l in rows]
+
+
+@app.get("/api/suppressions")
+def list_suppressions(user: User = Depends(require_user)):
+    with Session() as s:
+        rows = (
+            s.query(Suppression)
+            .filter(Suppression.owner_id == user.id)
+            .order_by(Suppression.created_at.desc())
+            .all()
+        )
+        return [r.public_dict() for r in rows]
 
 
 @app.get("/api/analytics")
@@ -752,16 +927,25 @@ def regenerate(lead_id: int, request: Request, user: User = Depends(require_user
 
 
 @app.post("/api/leads/{lead_id}/send-followup")
-def send(lead_id: int, draft: Draft, user: User = Depends(require_user)):
-    """Simulated send: records approval, no email leaves the system."""
+def send(lead_id: int, draft: Draft, request: Request, user: User = Depends(require_user)):
+    """Approve and send the first follow-up according to EMAIL_MODE (simulated, test, or live)."""
     with Session() as s:
         lead = find(s, lead_id, user.id)
+        result = _dispatch_approved_email(s, user, lead, draft.subject, draft.body, request, sequence=1)
         now = datetime.now(timezone.utc)
         lead.generated_email_subject = draft.subject
         lead.generated_email_body = draft.body
         lead.status = "sent"
         lead.first_sent_at = lead.first_sent_at or now
-        add_activity(lead, "Approved (simulated)", "First follow-up approved and sent (simulated)", at=now)
+        if result.simulated:
+            add_activity(lead, "Approved (simulated)", "First follow-up approved and sent (simulated)", at=now)
+        else:
+            add_activity(
+                lead,
+                f"Sent ({result.mode})",
+                f"First follow-up approved and sent via {result.provider} ({result.mode})",
+                at=now,
+            )
         old_stage = lead.stage or "New"
         if old_stage == "New":
             lead.stage = "Contacted"
@@ -776,7 +960,27 @@ def send(lead_id: int, draft: Draft, user: User = Depends(require_user)):
             lead.followup_due_at = None
             jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
         s.commit()
-        return lead.dict()
+        out = _lead_dict_with_suppression(s, lead)
+        out["send_mode"] = result.mode
+        return out
+
+
+@app.patch("/api/leads/{lead_id}/consent")
+def update_consent(lead_id: int, body: ConsentUpdate, user: User = Depends(require_user)):
+    with Session() as s:
+        lead = find(s, lead_id, user.id)
+        old_consent = lead.consent_status or "unknown"
+        lead.consent_status = body.consent_status
+        stopped = ""
+        if body.consent_status == "opted_out":
+            if lead.followup_due_at is not None:
+                stopped = " (reminders stopped)"
+            lead.followup_due_at = None
+            jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
+        if old_consent != body.consent_status:
+            add_activity(lead, "Consent updated", f"{old_consent} → {body.consent_status}{stopped}")
+        s.commit()
+        return _lead_dict_with_suppression(s, lead)
 
 
 @app.patch("/api/leads/{lead_id}/stage")
@@ -841,19 +1045,30 @@ def generate_second_draft(lead_id: int, request: Request, user: User = Depends(r
 
 
 @app.post("/api/leads/{lead_id}/send-second-followup")
-def send_second(lead_id: int, draft: Draft, user: User = Depends(require_user)):
-    """Simulated second send: records approval, no email leaves the system."""
+def send_second(lead_id: int, draft: Draft, request: Request, user: User = Depends(require_user)):
+    """Approve and send the second follow-up according to EMAIL_MODE (simulated, test, or live)."""
     with Session() as s:
         lead = find(s, lead_id, user.id)
+        result = _dispatch_approved_email(s, user, lead, draft.subject, draft.body, request, sequence=2)
         now = datetime.now(timezone.utc)
         lead.second_email_subject = draft.subject
         lead.second_email_body = draft.body
         lead.second_sent_at = now
         lead.followup_due_at = None
         jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
-        add_activity(lead, "Approved (simulated)", "Second follow-up approved and sent (simulated)", at=now)
+        if result.simulated:
+            add_activity(lead, "Approved (simulated)", "Second follow-up approved and sent (simulated)", at=now)
+        else:
+            add_activity(
+                lead,
+                f"Sent ({result.mode})",
+                f"Second follow-up approved and sent via {result.provider} ({result.mode})",
+                at=now,
+            )
         s.commit()
-        return lead.dict()
+        out = _lead_dict_with_suppression(s, lead)
+        out["send_mode"] = result.mode
+        return out
 
 
 @app.post("/api/leads/{lead_id}/make-due-now")
@@ -902,10 +1117,194 @@ def get_job(job_id: int, user: User = Depends(require_user)):
         return job.public_dict()
 
 
+def _unsubscribe_page(title: str, body_html: str) -> str:
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{html.escape(title)} — CloseLine</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;background:#121212;color:#f5f5f5;"
+        "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;}"
+        ".card{max-width:440px;width:100%;background:#1a1a1a;border:1px solid #2c2c2c;border-radius:16px;padding:28px;}"
+        "h1{margin:0 0 12px;font-size:20px;}p{color:#b3b3b3;line-height:1.5;font-size:14px;}"
+        "button{background:#f5f5f5;color:#121212;border:none;border-radius:10px;padding:10px 18px;"
+        "font-weight:600;cursor:pointer;font-size:14px;}</style></head>"
+        f"<body><main class='card'><h1>{html.escape(title)}</h1>{body_html}</main></body></html>"
+    )
+
+
+@app.get("/unsubscribe")
+def unsubscribe_page(token: str = ""):
+    data, err = verify_unsubscribe_token(token)
+    if err == "expired":
+        return HTMLResponse(
+            _unsubscribe_page(
+                "Unsubscribe link expired",
+                "<p>This unsubscribe link has expired. Please reply to the sender to opt out.</p>",
+            ),
+            status_code=410,
+        )
+    if err or not data:
+        return HTMLResponse(
+            _unsubscribe_page(
+                "Invalid unsubscribe link",
+                "<p>This unsubscribe link is invalid or tampered with.</p>",
+            ),
+            status_code=400,
+        )
+    safe_email = html.escape(data["email"])
+    safe_token = html.escape(token, quote=True)
+    return HTMLResponse(
+        _unsubscribe_page(
+            "Unsubscribe",
+            f"<p>Confirm you want to stop future emails to <strong>{safe_email}</strong>.</p>"
+            "<form method='post' action='/unsubscribe'>"
+            f"<input type='hidden' name='token' value='{safe_token}'>"
+            "<button type='submit'>Confirm unsubscribe</button>"
+            "</form>",
+        ),
+        status_code=200,
+    )
+
+
+@app.post("/unsubscribe")
+async def unsubscribe_confirm(request: Request, token: str = ""):
+    form_token = ""
+    if not token:
+        try:
+            form = await request.form()
+            form_token = str(form.get("token") or "")
+        except Exception:
+            form_token = ""
+    raw_token = (token or form_token).strip()
+    data, err = verify_unsubscribe_token(raw_token)
+    if err == "expired":
+        return HTMLResponse(
+            _unsubscribe_page(
+                "Unsubscribe link expired",
+                "<p>This unsubscribe link has expired. Please reply to the sender to opt out.</p>",
+            ),
+            status_code=410,
+        )
+    if err or not data:
+        return HTMLResponse(
+            _unsubscribe_page(
+                "Invalid unsubscribe link",
+                "<p>This unsubscribe link is invalid or tampered with.</p>",
+            ),
+            status_code=400,
+        )
+
+    uid = data["uid"]
+    email = data["email"]
+    now = datetime.now(timezone.utc)
+    with Session() as s:
+        _add_suppression(s, uid, email, reason="unsubscribe", detail="Unsubscribed via signed link")
+        matching = (
+            s.query(Lead)
+            .filter(Lead.owner_id == uid, func.lower(Lead.email) == email)
+            .all()
+        )
+        for lead in matching:
+            lead.consent_status = "opted_out"
+            lead.followup_due_at = None
+            jobs.cancel_pending(s, uid, lead.id, "process_reminder")
+            add_activity(lead, "Unsubscribed", "Opted out via unsubscribe link", at=now)
+        s.commit()
+
+    safe_email = html.escape(email)
+    return HTMLResponse(
+        _unsubscribe_page(
+            "You are unsubscribed",
+            f"<p><strong>{safe_email}</strong> has been added to the suppression list and will not receive further emails.</p>",
+        ),
+        status_code=200,
+    )
+
+
+@app.post("/api/webhooks/email/brevo")
+async def brevo_webhook(request: Request):
+    if not email_provider.get_webhook_secret():
+        raise HTTPException(503, "Webhook secret is not configured.")
+    raw_body = await request.body()
+    sig = request.headers.get("X-CloseLine-Signature") or request.headers.get("X-Brevo-Signature")
+    if not email_provider.verify_webhook_signature(raw_body, sig):
+        raise HTTPException(401, "Invalid webhook signature.")
+    try:
+        parsed = __import__("json").loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload.")
+
+    events = parsed if isinstance(parsed, list) else [parsed] if isinstance(parsed, dict) else []
+    processed = 0
+    now = datetime.now(timezone.utc)
+    with Session() as s:
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            event_type = str(ev.get("event") or "").strip().lower()
+            msg_id = str(ev.get("message-id") or ev.get("messageId") or ev.get("message_id") or "").strip()
+            recip = str(ev.get("email") or "").strip().lower()
+            send_row = None
+            if msg_id:
+                send_row = (
+                    s.query(EmailSend)
+                    .filter(EmailSend.message_id == msg_id)
+                    .order_by(EmailSend.id.desc())
+                    .first()
+                )
+            if send_row is None and recip:
+                send_row = (
+                    s.query(EmailSend)
+                    .filter(EmailSend.recipient_email == recip)
+                    .order_by(EmailSend.id.desc())
+                    .first()
+                )
+            if send_row is None:
+                continue
+            lead = (
+                s.query(Lead)
+                .filter(Lead.id == send_row.lead_id, Lead.owner_id == send_row.owner_id)
+                .first()
+            )
+            if not lead:
+                continue
+            if event_type == "delivered":
+                send_row.status = "delivered"
+                add_activity(lead, "Email delivered", "Delivery confirmed by provider webhook", at=now)
+                processed += 1
+            elif event_type in ("hard_bounce", "soft_bounce", "blocked", "invalid_email", "spam", "unsubscribed"):
+                send_row.status = "unsubscribed" if event_type == "unsubscribed" else "bounced"
+                target_email = recip or send_row.recipient_email
+                _add_suppression(
+                    s,
+                    send_row.owner_id,
+                    target_email,
+                    reason=event_type,
+                    detail=f"Brevo webhook: {event_type}",
+                )
+                if event_type in ("unsubscribed", "spam"):
+                    lead.consent_status = "opted_out"
+                lead.followup_due_at = None
+                jobs.cancel_pending(s, send_row.owner_id, lead.id, "process_reminder")
+                if event_type == "unsubscribed":
+                    add_activity(lead, "Unsubscribed", "Unsubscribed via provider webhook", at=now)
+                else:
+                    add_activity(
+                        lead,
+                        "Email bounced",
+                        f"Delivery failed ({event_type}); address added to suppression list",
+                        at=now,
+                    )
+                processed += 1
+        s.commit()
+    return {"processed": processed}
+
+
 @app.post("/api/demo/reset")
 def reset_demo(user: User = Depends(require_user)):
     """Clears only the logged-in user's leads and re-seeds 25 synthetic demo leads for them."""
     with Session() as s:
+        s.query(EmailSend).filter(EmailSend.owner_id == user.id).delete()
         s.query(Job).filter(Job.owner_id == user.id).delete()
         s.query(Lead).filter(Lead.owner_id == user.id).delete()
         s.commit()

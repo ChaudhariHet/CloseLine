@@ -178,16 +178,19 @@ class _IsolatedAppTestCase(unittest.TestCase):
         )
         cls._env_patch.start()
         import app.db
+        import app.email_provider
         import app.jobs
         import app.main
         import app.security
 
         importlib.reload(app.security)
         importlib.reload(app.db)
+        importlib.reload(app.email_provider)
         importlib.reload(app.jobs)
         importlib.reload(app.main)
         cls.main_mod = app.main
         cls.db_mod = app.db
+        cls.email_mod = app.email_provider
         cls.jobs_mod = app.jobs
         cls.security_mod = app.security
 
@@ -204,6 +207,8 @@ class _IsolatedAppTestCase(unittest.TestCase):
     def setUp(self):
         self.security_mod.rate_limiter.reset()
         with self.db_mod.Session() as s:
+            s.query(self.db_mod.EmailSend).delete()
+            s.query(self.db_mod.Suppression).delete()
             s.query(self.db_mod.Job).delete()
             s.query(self.db_mod.Lead).delete()
             s.query(self.db_mod.User).delete()
@@ -1287,6 +1292,423 @@ class TestOutcomesAndCalibration(_IsolatedAppTestCase):
             self.assertEqual(row[1], "New")
             self.assertIsNone(row[2])
             self.assertEqual(row[3], 0)
+        finally:
+            eng.dispose()
+            try:
+                os.remove(legacy_path)
+                os.rmdir(tmp_dir)
+            except OSError:
+                pass
+
+
+class TestEmailSendingAndSafety(_IsolatedAppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self._new_client()
+        r = self._signup(self.client, "sender@example.com")
+        self.assertEqual(r.status_code, 200)
+        self.api_key = r.json()["api_key"]
+        self.owner_id = r.json()["user"]["id"]
+
+    def tearDown(self):
+        self.client.close()
+
+    def _create_lead(self, email="recipient@example.com", consent_status="opted_in"):
+        r = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json={
+                "full_name": "Priya Nair",
+                "email": email,
+                "company_name": "Acme FinTech",
+                "company_size": 500,
+                "industry": "FinTech",
+                "job_title": "VP Marketing",
+                "website_visits": 10,
+                "pricing_page_views": 3,
+                "last_active_days": 1,
+                "consent_status": consent_status,
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        return r.json()
+
+    def test_consent_opted_out_blocks_sending_with_clear_reason(self):
+        lead = self._create_lead("optout@example.com", consent_status="unknown")
+        # Schedule a reminder first, then opt out -> reminders stopped and send blocked
+        self.assertEqual(
+            self.client.post(f"/api/leads/{lead['id']}/send-followup", json={"subject": "Hi", "body": "Body"}).status_code,
+            200,
+        )
+        opted_out = self.client.patch(
+            f"/api/leads/{lead['id']}/consent",
+            json={"consent_status": "opted_out"},
+        )
+        self.assertEqual(opted_out.status_code, 200)
+        self.assertEqual(opted_out.json()["consent_status"], "opted_out")
+        self.assertIsNone(opted_out.json()["followup_due_at"])
+
+        blocked1 = self.client.post(
+            f"/api/leads/{lead['id']}/send-followup",
+            json={"subject": "Hi", "body": "Body"},
+        )
+        self.assertEqual(blocked1.status_code, 400)
+        self.assertIn("opted out", blocked1.json()["detail"].lower())
+
+        blocked2 = self.client.post(
+            f"/api/leads/{lead['id']}/send-second-followup",
+            json={"subject": "Hi 2", "body": "Body 2"},
+        )
+        self.assertEqual(blocked2.status_code, 400)
+        self.assertIn("opted out", blocked2.json()["detail"].lower())
+
+        # Other user cannot update consent on owner's lead
+        other = self._new_client()
+        self.assertEqual(self._signup(other, "other_consent@example.com").status_code, 200)
+        self.assertEqual(
+            other.patch(f"/api/leads/{lead['id']}/consent", json={"consent_status": "opted_in"}).status_code,
+            404,
+        )
+        other.close()
+
+    def test_unsubscribe_link_suppression_and_expired_tampered_tokens(self):
+        lead = self._create_lead("unsub@example.com", consent_status="opted_in")
+        token = self.security_mod.sign_unsubscribe_token(self.owner_id, lead["email"], lead["id"])
+
+        # Tampered token rejected with 400
+        self.assertEqual(self.client.get(f"/unsubscribe?token={token}tampered").status_code, 400)
+        self.assertEqual(self.client.post("/unsubscribe", data={"token": f"{token}tampered"}).status_code, 400)
+
+        # Expired token rejected with 410
+        with patch.dict(os.environ, {"UNSUBSCRIBE_TOKEN_MAX_AGE_SECONDS": "1"}):
+            from itsdangerous import SignatureExpired
+
+            with patch.object(
+                self.security_mod,
+                "_unsubscribe_serializer",
+                return_value=MagicMock(loads=MagicMock(side_effect=SignatureExpired("expired"))),
+            ):
+                self.assertEqual(self.client.get(f"/unsubscribe?token={token}").status_code, 410)
+                self.assertEqual(self.client.post("/unsubscribe", data={"token": token}).status_code, 410)
+
+        # Valid GET shows confirmation page, POST suppresses and marks opted_out
+        g = self.client.get(f"/unsubscribe?token={token}")
+        self.assertEqual(g.status_code, 200)
+        self.assertIn("unsub@example.com", g.text)
+        self.assertIn("Confirm unsubscribe", g.text)
+
+        p = self.client.post("/unsubscribe", data={"token": token})
+        self.assertEqual(p.status_code, 200)
+        self.assertIn("unsubscribed", p.text.lower())
+
+        supps = self.client.get("/api/suppressions").json()
+        self.assertEqual(len(supps), 1)
+        self.assertEqual(supps[0]["email"], "unsub@example.com")
+        self.assertEqual(supps[0]["reason"], "unsubscribe")
+
+        # Even if consent is switched back to opted_in, suppression list still blocks sending
+        self.client.patch(f"/api/leads/{lead['id']}/consent", json={"consent_status": "opted_in"})
+        blocked = self.client.post(
+            f"/api/leads/{lead['id']}/send-followup",
+            json={"subject": "Hi", "body": "Body"},
+        )
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn("suppression list", blocked.json()["detail"].lower())
+
+        # Suppression list is scoped per user
+        other = self._new_client()
+        self.assertEqual(self._signup(other, "other_supp@example.com").status_code, 200)
+        self.assertEqual(other.get("/api/suppressions").json(), [])
+        other.close()
+
+    def test_daily_send_cap_enforced_per_user(self):
+        lead = self._create_lead("cap1@example.com", consent_status="opted_in")
+        with patch.dict(os.environ, {"DAILY_EMAIL_SEND_LIMIT": "2", "EMAIL_MODE": "simulated"}):
+            self.assertEqual(
+                self.client.post(f"/api/leads/{lead['id']}/send-followup", json={"subject": "S1", "body": "B1"}).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post(f"/api/leads/{lead['id']}/send-followup", json={"subject": "S2", "body": "B2"}).status_code,
+                200,
+            )
+            r3 = self.client.post(f"/api/leads/{lead['id']}/send-followup", json={"subject": "S3", "body": "B3"})
+            self.assertEqual(r3.status_code, 429)
+            self.assertIn("daily email send limit", r3.json()["detail"].lower())
+
+            me_data = self.client.get("/api/auth/me").json()
+            self.assertEqual(me_data["email"]["daily_sends_used"], 2)
+            self.assertEqual(me_data["email"]["daily_send_limit"], 2)
+
+            # A different user still has their own quota
+            other = self._new_client()
+            self.assertEqual(self._signup(other, "other_cap@example.com").status_code, 200)
+            other_lead = other.get("/api/leads").json()[0]
+            self.assertEqual(
+                other.post(f"/api/leads/{other_lead['id']}/send-followup", json={"subject": "S", "body": "B"}).status_code,
+                200,
+            )
+            other.close()
+
+    def test_test_mode_allowlist_and_live_mode_required_config(self):
+        allowed_lead = self._create_lead("allowed@example.com", consent_status="opted_in")
+        blocked_lead = self._create_lead("blocked@example.com", consent_status="opted_in")
+
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.content = b'{"messageId": "<msg-123@brevo>"}'
+        mock_resp.json.return_value = {"messageId": "<msg-123@brevo>"}
+
+        test_env = {
+            "EMAIL_MODE": "test",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_SENDER_NAME": "CloseLine Team",
+            "EMAIL_PHYSICAL_ADDRESS": "123 Main St, Ahmedabad",
+            "EMAIL_TEST_ALLOWLIST": "allowed@example.com",
+            "PUBLIC_BASE_URL": "https://closeline.example",
+        }
+        with patch.dict(os.environ, test_env):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp) as m_post:
+                # Address not on allowlist is blocked without calling Brevo
+                r_block = self.client.post(
+                    f"/api/leads/{blocked_lead['id']}/send-followup",
+                    json={"subject": "Hi", "body": "Hello there"},
+                )
+                self.assertEqual(r_block.status_code, 400)
+                self.assertIn("allowlist", r_block.json()["detail"].lower())
+                self.assertEqual(m_post.call_count, 0)
+
+                # Allowlisted address calls Brevo with footer + unsubscribe link + headers
+                r_ok = self.client.post(
+                    f"/api/leads/{allowed_lead['id']}/send-followup",
+                    json={"subject": "Hi Priya", "body": "Hello there"},
+                )
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertEqual(r_ok.json()["send_mode"], "test")
+                self.assertEqual(m_post.call_count, 1)
+                sent_json = m_post.call_args.kwargs["json"]
+                self.assertEqual(sent_json["to"][0]["email"], "allowed@example.com")
+                self.assertIn("CloseLine Team", sent_json["textContent"])
+                self.assertIn("123 Main St, Ahmedabad", sent_json["textContent"])
+                self.assertIn("https://closeline.example/unsubscribe?token=", sent_json["textContent"])
+                self.assertIn("List-Unsubscribe", sent_json["headers"])
+
+                me_test = self.client.get("/api/auth/me").json()
+                self.assertEqual(me_test["email"]["mode"], "test")
+                self.assertEqual(me_test["email"]["mode_label"], "Test")
+                self.assertTrue(me_test["email"]["ready"])
+
+        # Live mode refuses to send unless sender, address, and webhook secret are all set
+        incomplete_live = {
+            "EMAIL_MODE": "live",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_SENDER_NAME": "",
+            "EMAIL_PHYSICAL_ADDRESS": "",
+            "EMAIL_WEBHOOK_SECRET": "",
+        }
+        with patch.dict(os.environ, incomplete_live):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp) as m_post:
+                me_live = self.client.get("/api/auth/me").json()
+                self.assertEqual(me_live["email"]["mode"], "live")
+                self.assertFalse(me_live["email"]["ready"])
+                self.assertIn("EMAIL_SENDER_NAME", me_live["email"]["missing"])
+                self.assertIn("EMAIL_PHYSICAL_ADDRESS", me_live["email"]["missing"])
+                self.assertIn("EMAIL_WEBHOOK_SECRET", me_live["email"]["missing"])
+
+                r_live_block = self.client.post(
+                    f"/api/leads/{allowed_lead['id']}/send-followup",
+                    json={"subject": "Hi", "body": "Body"},
+                )
+                self.assertEqual(r_live_block.status_code, 503)
+                self.assertEqual(m_post.call_count, 0)
+
+        # Live mode succeeds once all required variables are set
+        complete_live = {
+            **incomplete_live,
+            "EMAIL_SENDER_NAME": "CloseLine Team",
+            "EMAIL_PHYSICAL_ADDRESS": "123 Main St, Ahmedabad",
+            "EMAIL_WEBHOOK_SECRET": "whsec-test-only",
+        }
+        with patch.dict(os.environ, complete_live):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp) as m_post:
+                r_live_ok = self.client.post(
+                    f"/api/leads/{allowed_lead['id']}/send-followup",
+                    json={"subject": "Hi", "body": "Body"},
+                )
+                self.assertEqual(r_live_ok.status_code, 200)
+                self.assertEqual(r_live_ok.json()["send_mode"], "live")
+                self.assertEqual(m_post.call_count, 1)
+
+    def test_delivery_and_bounce_webhooks_signature_and_suppression(self):
+        import hashlib
+        import hmac
+        import json
+
+        lead = self._create_lead("bounce@example.com", consent_status="opted_in")
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.content = b'{"messageId": "<wh-msg-1>"}'
+        mock_resp.json.return_value = {"messageId": "<wh-msg-1>"}
+
+        env = {
+            "EMAIL_MODE": "live",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_SENDER_NAME": "CloseLine Team",
+            "EMAIL_PHYSICAL_ADDRESS": "123 Main St, Ahmedabad",
+            "EMAIL_WEBHOOK_SECRET": "whsec-super-test",
+        }
+        with patch.dict(os.environ, env):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp):
+                self.assertEqual(
+                    self.client.post(
+                        f"/api/leads/{lead['id']}/send-followup",
+                        json={"subject": "Hi", "body": "Body"},
+                    ).status_code,
+                    200,
+                )
+
+        # Missing webhook secret -> 503
+        with patch.dict(os.environ, {"EMAIL_WEBHOOK_SECRET": ""}):
+            self.assertEqual(self.client.post("/api/webhooks/email/brevo", json={}).status_code, 503)
+
+        secret = "whsec-super-test"
+        delivered_body = json.dumps({
+            "event": "delivered",
+            "email": "bounce@example.com",
+            "message-id": "<wh-msg-1>",
+        }).encode("utf-8")
+
+        with patch.dict(os.environ, {"EMAIL_WEBHOOK_SECRET": secret}):
+            # Missing or bad signature -> 401
+            self.assertEqual(
+                self.client.post(
+                    "/api/webhooks/email/brevo",
+                    content=delivered_body,
+                    headers={"Content-Type": "application/json"},
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/webhooks/email/brevo",
+                    content=delivered_body,
+                    headers={"Content-Type": "application/json", "X-CloseLine-Signature": "deadbeef"},
+                ).status_code,
+                401,
+            )
+
+            # Valid signature records delivered event
+            del_sig = hmac.new(secret.encode("utf-8"), delivered_body, hashlib.sha256).hexdigest()
+            r_del = self.client.post(
+                "/api/webhooks/email/brevo",
+                content=delivered_body,
+                headers={"Content-Type": "application/json", "X-CloseLine-Signature": del_sig},
+            )
+            self.assertEqual(r_del.status_code, 200)
+            self.assertEqual(r_del.json()["processed"], 1)
+
+            # Hard bounce adds to suppression list, stops reminders, and blocks further sends
+            bounce_body = json.dumps({
+                "event": "hard_bounce",
+                "email": "bounce@example.com",
+                "message-id": "<wh-msg-1>",
+            }).encode("utf-8")
+            bounce_sig = "sha256=" + hmac.new(secret.encode("utf-8"), bounce_body, hashlib.sha256).hexdigest()
+            r_b = self.client.post(
+                "/api/webhooks/email/brevo",
+                content=bounce_body,
+                headers={"Content-Type": "application/json", "X-CloseLine-Signature": bounce_sig},
+            )
+            self.assertEqual(r_b.status_code, 200)
+            self.assertEqual(r_b.json()["processed"], 1)
+
+        updated_lead = next(item for item in self.client.get("/api/leads").json() if item["id"] == lead["id"])
+        events = [a["event"] for a in updated_lead["activities"]]
+        self.assertIn("Email delivered", events)
+        self.assertIn("Email bounced", events)
+        self.assertTrue(updated_lead["suppressed"])
+        self.assertEqual(updated_lead["suppression_reason"], "hard_bounce")
+        self.assertIsNone(updated_lead["followup_due_at"])
+
+        # Further sending is blocked by suppression
+        blocked = self.client.post(
+            f"/api/leads/{lead['id']}/send-second-followup",
+            json={"subject": "Follow up", "body": "Body"},
+        )
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn("hard_bounce", blocked.json()["detail"])
+
+    def test_legacy_db_migration_adds_email_columns_and_tables(self):
+        from sqlalchemy import create_engine, inspect, text
+
+        tmp_dir = tempfile.mkdtemp()
+        legacy_path = os.path.join(tmp_dir, "legacy_email.db")
+        eng = create_engine("sqlite:///" + legacy_path.replace("\\", "/"))
+        try:
+            with eng.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE users (
+                            id INTEGER PRIMARY KEY,
+                            email VARCHAR(254) UNIQUE NOT NULL,
+                            password_hash VARCHAR(255) NOT NULL,
+                            created_at DATETIME NOT NULL
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO users (id, email, password_hash, created_at)
+                        VALUES (1, 'old@example.com', 'hash', '2026-01-01 00:00:00')
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE leads (
+                            id INTEGER PRIMARY KEY,
+                            full_name VARCHAR,
+                            email VARCHAR,
+                            status VARCHAR,
+                            created_at DATETIME
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO leads (id, full_name, email, status, created_at)
+                        VALUES (1, 'Old Lead', 'oldlead@example.com', 'new', '2026-01-01 00:00:00')
+                        """
+                    )
+                )
+
+            self.db_mod.init_db(eng)
+            insp = inspect(eng)
+            self.assertTrue(insp.has_table("suppressions"))
+            self.assertTrue(insp.has_table("email_sends"))
+            lead_cols = {c["name"] for c in insp.get_columns("leads")}
+            user_cols = {c["name"] for c in insp.get_columns("users")}
+            self.assertIn("consent_status", lead_cols)
+            self.assertIn("last_message_id", lead_cols)
+            self.assertIn("emails_sent_date", user_cols)
+            self.assertIn("emails_sent_today", user_cols)
+
+            with eng.connect() as conn:
+                lrow = conn.execute(text("SELECT full_name, consent_status FROM leads WHERE id = 1")).fetchone()
+                urow = conn.execute(text("SELECT email, emails_sent_today FROM users WHERE id = 1")).fetchone()
+            self.assertEqual(lrow[0], "Old Lead")
+            self.assertEqual(lrow[1], "unknown")
+            self.assertEqual(urow[0], "old@example.com")
+            self.assertEqual(urow[1], 0)
         finally:
             eng.dispose()
             try:
