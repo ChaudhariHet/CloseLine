@@ -2266,5 +2266,221 @@ class TestSecurityAndQualityPass(_IsolatedAppTestCase):
         self.assertIn(("test", "fresh-ip"), rl._buckets)
 
 
+class TestCRMImportAndExport(_IsolatedAppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self._new_client()
+        r = self._signup(self.client, "crm_owner@example.com")
+        self.assertEqual(r.status_code, 200)
+        self.api_key = r.json()["api_key"]
+
+    def tearDown(self):
+        self.client.close()
+
+    def test_hubspot_nested_v1_and_flat_payloads_ingest_validate_and_dedupe(self):
+        # HubSpot v3 nested properties payload
+        hs_v3 = {
+            "properties": {
+                "firstname": "Priya",
+                "lastname": "Nair",
+                "email": "HubSpot@Example.com",
+                "company": "Acme FinTech",
+                "numberofemployees": "500",
+                "industry": "FinTech",
+                "jobtitle": "VP Marketing",
+                "hs_analytics_num_visits": "12",
+                "hs_pricing_page_views": "3",
+                "hs_analytics_source": "ORGANIC_SEARCH",
+            }
+        }
+        # Requires valid API key
+        self.assertEqual(self.client.post("/api/leads/ingest", json=hs_v3).status_code, 401)
+
+        r1 = self.client.post("/api/leads/ingest", headers={"X-API-Key": self.api_key}, json=hs_v3)
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.json()
+        self.assertFalse(d1["duplicate"])
+        self.assertEqual(d1["crm_format"], "hubspot")
+        self.assertEqual(d1["full_name"], "Priya Nair")
+        self.assertEqual(d1["email"], "hubspot@example.com")
+        self.assertEqual(d1["company_name"], "Acme FinTech")
+        self.assertEqual(d1["company_size"], 500)
+        self.assertEqual(d1["job_title"], "VP Marketing")
+        self.assertEqual(d1["lead_source"], "ORGANIC_SEARCH")
+        self.assertEqual(d1["score"], 94)
+
+        # HubSpot v1 wrapped {value: ...} payload with same email deduplicates and applies opt-out
+        hs_v1 = {
+            "properties": {
+                "firstname": {"value": "Priya"},
+                "lastname": {"value": "Nair"},
+                "email": {"value": "HUBSPOT@example.com"},
+                "company": {"value": "Acme FinTech"},
+                "numberofemployees": {"value": "1500"},
+                "industry": {"value": "FinTech"},
+                "jobtitle": {"value": "VP Marketing"},
+                "hs_email_optout": {"value": "true"},
+            }
+        }
+        r2 = self.client.post("/api/leads/ingest", headers={"X-API-Key": self.api_key}, json=hs_v1)
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.json()
+        self.assertTrue(d2["duplicate"])
+        self.assertEqual(d2["id"], d1["id"])
+        self.assertEqual(d2["company_size"], 1500)
+        self.assertEqual(d2["consent_status"], "opted_out")
+
+        # Flat HubSpot payload validation error (invalid employee count) -> 422
+        hs_bad = {
+            "firstname": "Bad",
+            "lastname": "Row",
+            "email": "bad_hs@example.com",
+            "company": "Bad Co",
+            "numberofemployees": "not-a-number",
+            "industry": "SaaS",
+            "jobtitle": "Founder",
+        }
+        self.assertEqual(
+            self.client.post("/api/leads/ingest", headers={"X-API-Key": self.api_key}, json=hs_bad).status_code,
+            422,
+        )
+
+    def test_salesforce_direct_and_wrapped_payloads_ingest_validate_and_dedupe(self):
+        from datetime import datetime, timedelta, timezone
+
+        two_days_ago = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")
+        sf_direct = {
+            "FirstName": "Rohan",
+            "LastName": "Mehta",
+            "Email": "SFLead@Example.com",
+            "Company": "Vertex SaaS",
+            "NumberOfEmployees": 250,
+            "Industry": "SaaS",
+            "Title": "Director of Sales",
+            "LeadSource": "Web-to-Lead",
+            "WebsiteVisits__c": 8,
+            "PricingPageViews__c": 2,
+            "LastActivityDate": two_days_ago,
+        }
+        r1 = self.client.post("/api/leads/ingest", headers={"X-API-Key": self.api_key}, json=sf_direct)
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.json()
+        self.assertFalse(d1["duplicate"])
+        self.assertEqual(d1["crm_format"], "salesforce")
+        self.assertEqual(d1["full_name"], "Rohan Mehta")
+        self.assertEqual(d1["email"], "sflead@example.com")
+        self.assertEqual(d1["company_name"], "Vertex SaaS")
+        self.assertEqual(d1["company_size"], 250)
+        self.assertEqual(d1["lead_source"], "Web-to-Lead")
+        self.assertEqual(d1["last_active_days"], 2)
+
+        # Wrapped Salesforce record with same email deduplicates and marks opted_out
+        sf_wrapped = {
+            "sobject": {
+                "FirstName": "Rohan",
+                "LastName": "Mehta",
+                "Email": "sflead@example.com",
+                "Company": "Vertex SaaS",
+                "NumberOfEmployees": 1200,
+                "Industry": "SaaS",
+                "Title": "VP Sales",
+                "HasOptedOutOfEmail": True,
+            }
+        }
+        r2 = self.client.post("/api/leads/ingest", headers={"X-API-Key": self.api_key}, json=sf_wrapped)
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.json()
+        self.assertTrue(d2["duplicate"])
+        self.assertEqual(d2["id"], d1["id"])
+        self.assertEqual(d2["company_size"], 1200)
+        self.assertEqual(d2["consent_status"], "opted_out")
+
+        # Invalid Salesforce payload (missing Company) -> 422
+        sf_bad = {
+            "FirstName": "No",
+            "LastName": "Company",
+            "Email": "noco@example.com",
+            "NumberOfEmployees": 50,
+            "Industry": "SaaS",
+            "Title": "Founder",
+        }
+        self.assertEqual(
+            self.client.post("/api/leads/ingest", headers={"X-API-Key": self.api_key}, json=sf_bad).status_code,
+            422,
+        )
+
+    def test_csv_export_scoped_to_owner_with_score_tier_stage_outcome_and_formula_safety(self):
+        import csv
+        import io
+
+        anon = self._new_client()
+        self.assertEqual(anon.get("/api/leads/export").status_code, 401)
+        anon.close()
+
+        # Ingest a lead with a formula-like company name for User A and close it as won
+        la = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json={
+                "full_name": "Alice OwnerA",
+                "email": "alice_a@example.com",
+                "company_name": "=HYPERLINK(\"http://evil\")",
+                "company_size": 500,
+                "industry": "SaaS",
+                "job_title": "VP Sales",
+                "website_visits": 10,
+                "pricing_page_views": 3,
+                "last_active_days": 1,
+            },
+        ).json()
+        self.assertEqual(
+            self.client.patch(
+                f"/api/leads/{la['id']}/stage",
+                json={"stage": "Closed", "outcome": "won", "outcome_reason": "Signed contract"},
+            ).status_code,
+            200,
+        )
+
+        # User B ingests a private lead that must NOT appear in User A's export
+        client_b = self._new_client()
+        rb = self._signup(client_b, "crm_other@example.com")
+        self.assertEqual(rb.status_code, 200)
+        key_b = rb.json()["api_key"]
+        client_b.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": key_b},
+            json={
+                "full_name": "Bob SecretB",
+                "email": "bob_secret@example.com",
+                "company_name": "Secret Co",
+                "company_size": 300,
+                "industry": "FinTech",
+                "job_title": "CEO",
+            },
+        )
+        client_b.close()
+
+        exp = self.client.get("/api/leads/export")
+        self.assertEqual(exp.status_code, 200)
+        self.assertIn("text/csv", exp.headers.get("content-type", ""))
+        self.assertEqual(exp.headers.get("cache-control"), "no-store")
+        self.assertIn("attachment;", exp.headers.get("content-disposition", ""))
+
+        rows = list(csv.DictReader(io.StringIO(exp.text)))
+        self.assertEqual(len(rows), 26)
+        for col in ("score", "tier", "stage", "outcome", "outcome_reason"):
+            self.assertIn(col, rows[0])
+
+        emails = {row["email"] for row in rows}
+        self.assertIn("alice_a@example.com", emails)
+        self.assertNotIn("bob_secret@example.com", emails)
+
+        alice_row = next(row for row in rows if row["email"] == "alice_a@example.com")
+        self.assertEqual(alice_row["stage"], "Closed")
+        self.assertEqual(alice_row["outcome"], "won")
+        self.assertEqual(alice_row["outcome_reason"], "Signed contract")
+        self.assertTrue(alice_row["company_name"].startswith("'="))
+
+
 if __name__ == "__main__":
     unittest.main()

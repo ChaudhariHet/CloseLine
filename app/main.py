@@ -4,10 +4,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import func, text
 from .db import Base, engine, init_db, Session, Lead, User, Job, Suppression, EmailSend, _iso
-from . import email_provider, jobs
+from . import crm, email_provider, jobs
 from .scoring import (
     SCORING_SIGNALS,
     build_calibration_report,
@@ -37,6 +37,7 @@ from .security import (
 
 MAX_CSV_BYTES = 1024 * 1024
 MAX_CSV_ROWS = 500
+MAX_INGEST_BYTES = 64 * 1024
 MAX_WEBHOOK_BYTES = 256 * 1024
 EMAIL_PATTERN = r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
 
@@ -707,6 +708,66 @@ def leads(user: User = Depends(require_user)):
         return [_lead_dict_with_suppression(s, l, suppressed_map) for l in rows]
 
 
+@app.get("/api/leads/export")
+def export_leads_csv(user: User = Depends(require_user)):
+    columns = [
+        "id",
+        "full_name",
+        "email",
+        "company_name",
+        "company_size",
+        "industry",
+        "job_title",
+        "lead_source",
+        "score",
+        "tier",
+        "stage",
+        "outcome",
+        "outcome_reason",
+        "status",
+        "consent_status",
+        "is_synthetic",
+        "created_at",
+        "closed_at",
+    ]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(columns)
+    with Session() as s:
+        rows = (
+            s.query(Lead)
+            .filter(Lead.owner_id == user.id)
+            .order_by(Lead.score.desc(), Lead.id.asc())
+            .all()
+        )
+        for l in rows:
+            writer.writerow([
+                crm.csv_safe_cell(l.id),
+                crm.csv_safe_cell(l.full_name),
+                crm.csv_safe_cell(l.email),
+                crm.csv_safe_cell(l.company_name),
+                crm.csv_safe_cell(l.company_size),
+                crm.csv_safe_cell(l.industry),
+                crm.csv_safe_cell(l.job_title),
+                crm.csv_safe_cell(l.lead_source),
+                crm.csv_safe_cell(l.score),
+                crm.csv_safe_cell(l.tier),
+                crm.csv_safe_cell(l.stage or "New"),
+                crm.csv_safe_cell(l.outcome),
+                crm.csv_safe_cell(l.outcome_reason),
+                crm.csv_safe_cell(l.status),
+                crm.csv_safe_cell(l.consent_status or "unknown"),
+                crm.csv_safe_cell(bool(l.is_synthetic)),
+                crm.csv_safe_cell(_iso(l.created_at)),
+                crm.csv_safe_cell(_iso(l.closed_at)),
+            ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="closeline-leads.csv"'},
+    )
+
+
 @app.get("/api/suppressions")
 def list_suppressions(user: User = Depends(require_user)):
     with Session() as s:
@@ -915,8 +976,7 @@ def analytics_outcomes(user: User = Depends(require_user)):
 
 
 @app.post("/api/leads/ingest")
-def ingest(
-    item: LeadIn,
+async def ingest(
     request: Request,
     draft_now: bool = False,
     user: User = Depends(require_webhook_user),
@@ -924,7 +984,28 @@ def ingest(
     rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
     if draft_now:
         rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
-    return save(item, owner_id=user.id, enqueue_draft=True, draft_now=draft_now)
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_INGEST_BYTES:
+        raise HTTPException(413, "Payload exceeds 64 KB limit.")
+    raw_body = await request.body()
+    if len(raw_body) > MAX_INGEST_BYTES:
+        raise HTTPException(413, "Payload exceeds 64 KB limit.")
+    try:
+        raw_payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload.")
+    try:
+        mapped, crm_format = crm.normalize_ingest_payload(raw_payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    try:
+        item = LeadIn(**mapped)
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors(include_url=False, include_context=False))
+    out = save(item, owner_id=user.id, enqueue_draft=True, draft_now=draft_now)
+    if crm_format != "native":
+        out["crm_format"] = crm_format
+    return out
 
 
 @app.post("/api/leads/try-live")

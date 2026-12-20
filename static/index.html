@@ -992,6 +992,13 @@
                 <button class="btn-secondary rounded-xl px-3.5 py-2 text-sm font-medium" disabled=${busy} onClick=${() => post('/api/leads/sample')}>
                   Add sample lead
                 </button>
+                <a
+                  href="/api/leads/export"
+                  download="closeline-leads.csv"
+                  class="btn-secondary rounded-xl px-3.5 py-2 text-sm font-medium inline-flex items-center"
+                >
+                  Export CSV
+                </a>
                 <label class="btn-primary rounded-xl px-3.5 py-2 text-sm font-semibold cursor-pointer inline-flex items-center">
                   Upload CSV
                   <input type="file" accept=".csv" class="sr-only" onChange=${uploadCsv} />

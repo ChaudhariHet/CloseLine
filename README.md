@@ -41,6 +41,7 @@ CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (F
 - **Real database analytics**: Calculates counts by tier, stage, and source, waiting > 24h count, due reminders, and median capture-to-first-approved duration directly from SQLite or PostgreSQL.
 - **Outcomes and scoring calibration**: Requires a `won`/`lost` outcome and reason when moving a lead to `Closed`, provides an owner-scoped **Outcomes** view with conversion rates by tier, source, and each scoring reason, and shows an advisory-only calibration report only once at least 50 closed, non-synthetic leads exist (seeded demo and sample leads are marked synthetic and excluded; scoring weights are never changed automatically).
 - **Database-backed job queue**: Persists background work in a SQL `jobs` table (`type`, `payload`, `owner_id`, `status`, `attempts`, `run_at`, `last_error`) processed by an in-process worker thread started with the app, with exponential backoff retries, stale-lock reaping, sanitized `last_error` recording (exception type or safe internal message only), and recovery of pending/interrupted jobs on restart (no Redis, Celery, or external broker).
+- **CRM webhook mapping & CSV export**: `POST /api/leads/ingest` accepts native CloseLine, HubSpot-style (nested `properties` or flat), and Salesforce-style (`FirstName`/`LastName`/`Email`/`Company`/etc. or wrapped `sobject`) payloads protected by the per-user `X-API-Key`, validates them, and deduplicates by email. `GET /api/leads/export` exports only the logged-in user's leads as CSV including `score`, `tier`, `stage`, and `outcome` (with formula-injection neutralization).
 - **Multi-user isolation and webhook ingestion**: Supports invite-code signup (`SIGNUP_CODE`), `bcrypt` password hashing, signed `HttpOnly` session cookies (`SECRET_KEY` / `SESSION_SECRET`), per-user `X-API-Key` webhook ingestion with key rotation, email deduplication per owner, CSV upload (up to 1 MB / 500 rows), **Try it live** testing, **Reset demo data** per account, sliding-window rate limits, daily AI draft caps, and dark/light themes.
 
 ## How Scoring Works
@@ -176,9 +177,10 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 | `GET` | `/api/auth/me` | Session cookie | Returns current user info and daily AI draft usage |
 | `POST` | `/api/auth/api-key/rotate` | Session cookie | Rotates the user's webhook API key and returns the new key once |
 | `GET` | `/api/leads` | Session cookie | Lists the logged-in user's leads sorted by score descending |
+| `GET` | `/api/leads/export` | Session cookie | Exports only the logged-in user's leads as CSV with `score`, `tier`, `stage`, and `outcome` |
 | `GET` | `/api/analytics` | Session cookie | Computes tier, stage, source, overdue, and median approval metrics |
 | `GET` | `/api/analytics/outcomes` | Session cookie | Computes owner-scoped win/loss conversion rates by tier, source, and scoring reason plus an advisory calibration report (requires ≥ 50 non-synthetic closed leads) |
-| `POST` | `/api/leads/ingest` | `X-API-Key` | Webhook endpoint to ingest, score, and deduplicate a lead by email |
+| `POST` | `/api/leads/ingest` | `X-API-Key` | Webhook endpoint mapping native, HubSpot-style, and Salesforce-style lead payloads, validating them, and deduplicating by email |
 | `POST` | `/api/leads/try-live` | Session cookie | Ingests a lead from the **Try it live** form and drafts immediately |
 | `POST` | `/api/leads/sample` | Session cookie | Generates and stores one synthetic sample lead |
 | `POST` | `/api/leads/upload-csv` | Session cookie | Imports and deduplicates leads from a CSV (max 1 MB, 500 rows) |
@@ -204,13 +206,14 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 - **Synthetic seed data**: Each new account and **Reset demo data** action seeds 25 synthetic leads with randomized attributes and capture times in the last 48 hours.
 - **Assumed scoring weights (not trained)**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not trained on historical close data. The **Outcomes** calibration report is strictly advisory, requires at least 50 closed non-synthetic leads before suggesting adjustments, warns that small samples are unreliable, excludes seeded demo/sample leads, and never changes weights automatically.
 - **AI drafts require human review**: Regex checks in `check_draft_safety` catch common pricing, percentage, and reply/open patterns, but are not exhaustive and cannot guarantee factual accuracy.
+- **No OAuth CRM sync**: CloseLine maps incoming HubSpot-style and Salesforce-style webhook payloads at `POST /api/leads/ingest` and exports per-user CSVs via `GET /api/leads/export`, but it does not implement OAuth sync. **Live CRM sync needs a registered app for each CRM** (for example, a HubSpot app and a Salesforce Connected App) with OAuth credentials and permissions.
 - **Single-process worker, limits, and CDN assets**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE` and stale `running` locks expire after `JOB_STALE_SECONDS`, while startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent) and `last_error` stores only exception class names or safe internal messages (never raw exception text). In-memory sliding-window rate limits also assume a single process, and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
 
 ## Roadmap
 
 - Company-level workspaces with shared team queues and role-based permissions.
 - Additional email providers beyond Brevo and custom sender domain verification tooling.
-- Bidirectional CRM integrations to sync leads, stages, and approved activity logs.
+- Registered HubSpot/Salesforce OAuth apps for live bidirectional CRM sync.
 - Human-reviewed scoring weight profiles and A/B validation once sufficient real outcome data accumulates.
 
 ## Author
