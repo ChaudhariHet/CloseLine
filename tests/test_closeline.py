@@ -1969,5 +1969,302 @@ class TestEmailSendingAndSafety(_IsolatedAppTestCase):
         self.assertFalse(any(a["event"] == "Email bounced" for a in updated["activities"]))
 
 
+class TestSecurityAndQualityPass(_IsolatedAppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self._new_client()
+        r = self._signup(self.client, "sec@example.com")
+        self.assertEqual(r.status_code, 200)
+        self.api_key = r.json()["api_key"]
+        self.owner_id = r.json()["user"]["id"]
+
+    def tearDown(self):
+        self.client.close()
+
+    def _create_lead(self, email="sec_lead@example.com", consent_status="opted_in"):
+        r = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json={
+                "full_name": "Priya Nair",
+                "email": email,
+                "company_name": "Acme FinTech",
+                "company_size": 500,
+                "industry": "FinTech",
+                "job_title": "VP Marketing",
+                "website_visits": 10,
+                "pricing_page_views": 3,
+                "last_active_days": 1,
+                "consent_status": consent_status,
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        return r.json()
+
+    def test_production_requires_secret_key_and_multibyte_password_validation(self):
+        with patch.dict(os.environ, {"ENV": "production", "SECRET_KEY": "", "SESSION_SECRET": ""}):
+            with self.assertRaises(RuntimeError):
+                self.security_mod.get_session_secret()
+
+        pw_multibyte = "😀" * 30  # 30 chars, 120 UTF-8 bytes > bcrypt 72-byte limit
+        self.assertEqual(
+            self._signup(self.client, "emoji@example.com", password=pw_multibyte).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "emoji@example.com", "password": pw_multibyte}).status_code,
+            422,
+        )
+
+    def test_login_runs_dummy_verify_for_unknown_user(self):
+        with patch.object(self.main_mod, "verify_dummy_password") as m_dummy:
+            r = self.client.post(
+                "/api/auth/login",
+                json={"email": "doesnotexist@example.com", "password": "wrongpassword"},
+            )
+            self.assertEqual(r.status_code, 401)
+            self.assertEqual(m_dummy.call_count, 1)
+
+    def test_api_and_unsubscribe_cache_and_referrer_headers(self):
+        r_leads = self.client.get("/api/leads")
+        r_me = self.client.get("/api/auth/me")
+        self.assertEqual(r_leads.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(r_me.headers.get("Cache-Control"), "no-store")
+
+        token = self.security_mod.sign_unsubscribe_token(self.owner_id, "hdr@example.com")
+        r_unsub = self.client.get(f"/unsubscribe?token={token}")
+        self.assertEqual(r_unsub.status_code, 200)
+        self.assertEqual(r_unsub.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(r_unsub.headers.get("Referrer-Policy"), "no-referrer")
+
+    def test_unsubscribe_rate_limit_and_replay_idempotency(self):
+        lead = self._create_lead("replay@example.com", consent_status="opted_in")
+        token = self.security_mod.sign_unsubscribe_token(self.owner_id, lead["email"], lead["id"])
+
+        # Replaying POST /unsubscribe twice records only one Unsubscribed event
+        self.assertEqual(self.client.post("/unsubscribe", data={"token": token}).status_code, 200)
+        self.assertEqual(self.client.post("/unsubscribe", data={"token": token}).status_code, 200)
+        updated = next(item for item in self.client.get("/api/leads").json() if item["id"] == lead["id"])
+        unsub_events = [a for a in updated["activities"] if a["event"] == "Unsubscribed"]
+        self.assertEqual(len(unsub_events), 1)
+
+        # Rate limit enforced
+        self.security_mod.rate_limiter.reset()
+        with patch.dict(os.environ, {"RATE_LIMIT_UNSUBSCRIBE": "2"}):
+            self.assertEqual(self.client.get(f"/unsubscribe?token={token}").status_code, 200)
+            self.assertEqual(self.client.get(f"/unsubscribe?token={token}").status_code, 200)
+            self.assertEqual(self.client.get(f"/unsubscribe?token={token}").status_code, 429)
+
+    def test_webhook_rate_limit_size_limit_replay_and_cross_tenant_isolation(self):
+        import hashlib
+        import hmac
+        import json
+
+        lead = self._create_lead("whsec@example.com", consent_status="opted_in")
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.content = b'{"messageId": "<sec-wh-1>"}'
+        mock_resp.json.return_value = {"messageId": "<sec-wh-1>"}
+
+        secret = "whsec-sec-pass"
+        live_env = {
+            "EMAIL_MODE": "live",
+            "BREVO_API_KEY": "fake-brevo-key",
+            "EMAIL_SENDER_EMAIL": "hello@verified.example",
+            "EMAIL_SENDER_NAME": "CloseLine Team",
+            "EMAIL_PHYSICAL_ADDRESS": "123 Main St, Ahmedabad",
+            "EMAIL_WEBHOOK_SECRET": secret,
+        }
+        with patch.dict(os.environ, live_env):
+            with patch.object(self.email_mod.httpx, "post", return_value=mock_resp):
+                self.assertEqual(
+                    self.client.post(
+                        f"/api/leads/{lead['id']}/send-followup",
+                        json={"subject": "Hi", "body": "Body"},
+                    ).status_code,
+                    200,
+                )
+
+            # Oversized payload (> 256 KB) rejected with 413
+            big_body = b"{" + (b" " * (256 * 1024 + 50)) + b"}"
+            self.assertEqual(
+                self.client.post(
+                    "/api/webhooks/email/brevo",
+                    content=big_body,
+                    headers={"Content-Type": "application/json"},
+                ).status_code,
+                413,
+            )
+
+            # Explicit unknown message-id with owner's email must NOT fall back and corrupt owner's lead
+            bogus_body = json.dumps({
+                "event": "hard_bounce",
+                "email": "whsec@example.com",
+                "message-id": "<unrelated-other-tenant-msg>",
+            }).encode("utf-8")
+            bogus_sig = hmac.new(secret.encode("utf-8"), bogus_body, hashlib.sha256).hexdigest()
+            r_bogus = self.client.post(
+                "/api/webhooks/email/brevo",
+                content=bogus_body,
+                headers={"Content-Type": "application/json", "X-CloseLine-Signature": bogus_sig},
+            )
+            self.assertEqual(r_bogus.status_code, 200)
+            self.assertEqual(r_bogus.json()["processed"], 0)
+            self.assertEqual(self.client.get("/api/suppressions").json(), [])
+
+            # Replaying the same delivered event does not duplicate timeline events
+            del_body = json.dumps({
+                "event": "delivered",
+                "email": "whsec@example.com",
+                "message-id": "<sec-wh-1>",
+            }).encode("utf-8")
+            del_sig = hmac.new(secret.encode("utf-8"), del_body, hashlib.sha256).hexdigest()
+            r1 = self.client.post(
+                "/api/webhooks/email/brevo",
+                content=del_body,
+                headers={"Content-Type": "application/json", "X-CloseLine-Signature": del_sig},
+            )
+            r2 = self.client.post(
+                "/api/webhooks/email/brevo",
+                content=del_body,
+                headers={"Content-Type": "application/json", "X-CloseLine-Signature": del_sig},
+            )
+            self.assertEqual(r1.json()["processed"], 1)
+            self.assertEqual(r2.json()["processed"], 0)
+            updated = next(item for item in self.client.get("/api/leads").json() if item["id"] == lead["id"])
+            self.assertEqual(len([a for a in updated["activities"] if a["event"] == "Email delivered"]), 1)
+
+            # Replaying hard_bounce does not duplicate Email bounced timeline event
+            bounce_body = json.dumps({
+                "event": "hard_bounce",
+                "email": "whsec@example.com",
+                "message-id": "<sec-wh-1>",
+            }).encode("utf-8")
+            bounce_sig = hmac.new(secret.encode("utf-8"), bounce_body, hashlib.sha256).hexdigest()
+            b1 = self.client.post(
+                "/api/webhooks/email/brevo",
+                content=bounce_body,
+                headers={"Content-Type": "application/json", "X-CloseLine-Signature": bounce_sig},
+            )
+            b2 = self.client.post(
+                "/api/webhooks/email/brevo",
+                content=bounce_body,
+                headers={"Content-Type": "application/json", "X-CloseLine-Signature": bounce_sig},
+            )
+            self.assertEqual(b1.json()["processed"], 1)
+            self.assertEqual(b2.json()["processed"], 0)
+            updated = next(item for item in self.client.get("/api/leads").json() if item["id"] == lead["id"])
+            self.assertEqual(len([a for a in updated["activities"] if a["event"] == "Email bounced"]), 1)
+
+            # Webhook rate limit enforced
+            self.security_mod.rate_limiter.reset()
+            with patch.dict(os.environ, {"RATE_LIMIT_EMAIL_WEBHOOK": "2"}):
+                self.assertEqual(self.client.post("/api/webhooks/email/brevo", content=del_body).status_code, 401)
+                self.assertEqual(self.client.post("/api/webhooks/email/brevo", content=del_body).status_code, 401)
+                self.assertEqual(self.client.post("/api/webhooks/email/brevo", content=del_body).status_code, 429)
+
+    def test_webhook_auth_rate_limit_and_demo_reset_rate_limit(self):
+        self.security_mod.rate_limiter.reset()
+        lead_payload = {
+            "full_name": "Test Lead",
+            "email": "rl@example.com",
+            "company_name": "Acme",
+            "company_size": 100,
+            "industry": "SaaS",
+            "job_title": "VP",
+        }
+        with patch.dict(os.environ, {"RATE_LIMIT_WEBHOOK_AUTH": "2", "RATE_LIMIT_DEMO_RESET": "2"}):
+            self.assertEqual(
+                self.client.post("/api/leads/ingest", headers={"X-API-Key": "cl_bad1"}, json=lead_payload).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.post("/api/leads/ingest", headers={"X-API-Key": "cl_bad2"}, json=lead_payload).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.post("/api/leads/ingest", headers={"X-API-Key": "cl_bad3"}, json=lead_payload).status_code,
+                429,
+            )
+
+            self.assertEqual(self.client.post("/api/demo/reset").status_code, 200)
+            self.assertEqual(self.client.post("/api/demo/reset").status_code, 200)
+            self.assertEqual(self.client.post("/api/demo/reset").status_code, 429)
+
+    def test_generate_followup_checks_owner_before_lock_and_input_validation(self):
+        other = self._new_client()
+        self.assertEqual(self._signup(other, "other_lock@example.com").status_code, 200)
+        b_lead_id = other.get("/api/leads").json()[0]["id"]
+        other.close()
+
+        # Even if User B's lead_id is locked, User A gets 404 (not 409)
+        with self.main_mod._draft_lock:
+            self.main_mod._drafting_ids.add(b_lead_id)
+        try:
+            self.assertEqual(self.client.post(f"/api/leads/{b_lead_id}/generate-followup").status_code, 404)
+        finally:
+            with self.main_mod._draft_lock:
+                self.main_mod._drafting_ids.discard(b_lead_id)
+
+        lead = self._create_lead("val@example.com", consent_status="opted_in")
+        # CRLF in Draft subject or whitespace-only body -> 422
+        self.assertEqual(
+            self.client.post(
+                f"/api/leads/{lead['id']}/send-followup",
+                json={"subject": "Hi\r\nBcc: evil@example.com", "body": "Body"},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/leads/{lead['id']}/send-followup",
+                json={"subject": "Hi", "body": "   "},
+            ).status_code,
+            422,
+        )
+        # Newline in LeadIn full_name -> 422
+        self.assertEqual(
+            self.client.post(
+                "/api/leads/try-live",
+                json={
+                    "full_name": "Bad\nName",
+                    "email": "nl@example.com",
+                    "company_name": "Acme",
+                    "company_size": 50,
+                    "industry": "SaaS",
+                    "job_title": "VP",
+                },
+            ).status_code,
+            422,
+        )
+        # NUL byte in CSV -> 400 (not 500)
+        self.assertEqual(
+            self.client.post(
+                "/api/leads/upload-csv",
+                files={"file": ("bad.csv", b"full_name,email\nA\x00B,a@example.com\n", "text/csv")},
+            ).status_code,
+            400,
+        )
+        # Unsafe PUBLIC_BASE_URL scheme -> 503
+        with patch.dict(os.environ, {"PUBLIC_BASE_URL": "javascript:alert(1)"}):
+            r_bad_url = self.client.post(
+                f"/api/leads/{lead['id']}/send-followup",
+                json={"subject": "Hi", "body": "Body"},
+            )
+            self.assertEqual(r_bad_url.status_code, 503)
+
+    def test_rate_limiter_prunes_stale_buckets(self):
+        from collections import deque
+        import time
+
+        rl = self.security_mod.RateLimiter()
+        expired_ts = time.monotonic() - 120.0
+        for i in range(10_005):
+            rl._buckets[("test", f"ip-{i}")] = deque([expired_ts])
+        rl.check("test", "fresh-ip", limit=5, window_seconds=60)
+        self.assertLess(len(rl._buckets), 10)
+        self.assertIn(("test", "fresh-ip"), rl._buckets)
+
+
 if __name__ == "__main__":
     unittest.main()

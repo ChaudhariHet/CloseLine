@@ -67,7 +67,13 @@ def get_daily_send_limit() -> int:
 
 
 def get_public_base_url(fallback: str = "") -> str:
-    return (os.getenv("PUBLIC_BASE_URL", "").strip() or fallback).rstrip("/")
+    raw = os.getenv("PUBLIC_BASE_URL", "").strip()
+    candidate = raw or fallback.strip()
+    if not candidate:
+        return ""
+    if not candidate.lower().startswith(("http://", "https://")):
+        raise EmailConfigError("PUBLIC_BASE_URL must start with http:// or https://.")
+    return candidate.rstrip("/")
 
 
 def email_mode_status() -> dict:

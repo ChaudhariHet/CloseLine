@@ -25,7 +25,11 @@ def is_production() -> bool:
 
 def get_session_secret() -> str:
     val = os.getenv("SECRET_KEY", "").strip() or os.getenv("SESSION_SECRET", "").strip()
-    return val or _EPHEMERAL_SECRET
+    if val:
+        return val
+    if is_production():
+        raise RuntimeError("SECRET_KEY (or SESSION_SECRET) must be set when ENV=production.")
+    return _EPHEMERAL_SECRET
 
 
 def _serializer() -> URLSafeTimedSerializer:
@@ -96,6 +100,14 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 
 
+_DUMMY_PASSWORD_HASH = hash_password("closeline-dummy-timing-guard")
+
+
+def verify_dummy_password(password: str) -> None:
+    """Run bcrypt verification for non-existent users to reduce login timing differences."""
+    verify_password(password or "invalid", _DUMMY_PASSWORD_HASH)
+
+
 def verify_invite_code(code: str) -> bool:
     expected = os.getenv("SIGNUP_CODE", "").strip()
     if not expected:
@@ -138,6 +150,10 @@ class RateLimiter:
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
+            if len(self._buckets) > 10_000:
+                stale_keys = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                for k in stale_keys:
+                    self._buckets.pop(k, None)
             q = self._buckets[(bucket, key)]
             while q and q[0] <= cutoff:
                 q.popleft()

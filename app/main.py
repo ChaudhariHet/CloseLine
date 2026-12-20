@@ -1,10 +1,10 @@
-import csv, hmac, html, io, os, random, statistics, threading, uuid
+import csv, hmac, html, io, json, os, random, statistics, threading, uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, text
 from .db import Base, engine, init_db, Session, Lead, User, Job, Suppression, EmailSend, _iso
 from . import email_provider, jobs
@@ -28,6 +28,7 @@ from .security import (
     rate_limiter,
     sign_session,
     sign_unsubscribe_token,
+    verify_dummy_password,
     verify_invite_code,
     verify_password,
     verify_session,
@@ -36,7 +37,20 @@ from .security import (
 
 MAX_CSV_BYTES = 1024 * 1024
 MAX_CSV_ROWS = 500
+MAX_WEBHOOK_BYTES = 256 * 1024
 EMAIL_PATTERN = r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
+
+
+def _reject_newlines(v: str) -> str:
+    if "\r" in v or "\n" in v:
+        raise ValueError("Line breaks are not allowed in this field.")
+    return v
+
+
+def _check_password_bytes(v: str) -> str:
+    if len(v.encode("utf-8")) > 72:
+        raise ValueError("Password exceeds bcrypt's 72-byte UTF-8 limit.")
+    return v
 
 
 class LeadIn(BaseModel):
@@ -52,10 +66,20 @@ class LeadIn(BaseModel):
     last_active_days: int = Field(0, ge=0, le=36_500)
     consent_status: Literal["unknown", "opted_in", "opted_out"] = "unknown"
 
+    @field_validator("full_name", "company_name", "industry", "job_title", "lead_source")
+    @classmethod
+    def no_newlines(cls, v: str) -> str:
+        return _reject_newlines(v)
+
 
 class Draft(BaseModel):
-    subject: str = Field(min_length=1, max_length=300)
-    body: str = Field(min_length=1, max_length=10_000)
+    subject: str = Field(min_length=1, max_length=300, pattern=r"\S")
+    body: str = Field(min_length=1, max_length=10_000, pattern=r"\S")
+
+    @field_validator("subject")
+    @classmethod
+    def subject_no_newlines(cls, v: str) -> str:
+        return _reject_newlines(v)
 
 
 class StageUpdate(BaseModel):
@@ -73,10 +97,20 @@ class SignupIn(BaseModel):
     password: str = Field(min_length=8, max_length=72)
     invite_code: str = Field(min_length=1, max_length=128)
 
+    @field_validator("password")
+    @classmethod
+    def password_utf8_len(cls, v: str) -> str:
+        return _check_password_bytes(v)
+
 
 class LoginIn(BaseModel):
     email: str = Field(max_length=254, pattern=EMAIL_PATTERN)
     password: str = Field(min_length=1, max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def password_utf8_len(cls, v: str) -> str:
+        return _check_password_bytes(v)
 
 
 def ensure_reminder_jobs() -> None:
@@ -170,6 +204,10 @@ async def add_security_headers(request: Request, call_next):
         "base-uri 'self'; "
         "form-action 'self'"
     )
+    if request.url.path.startswith("/api/") or request.url.path == "/unsubscribe":
+        response.headers["Cache-Control"] = "no-store"
+    if request.url.path == "/unsubscribe":
+        response.headers["Referrer-Policy"] = "no-referrer"
     if is_production():
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -203,6 +241,7 @@ def require_webhook_user(
     request: Request,
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ) -> User:
+    rate_limiter.check("webhook_auth", client_ip(request), env_int("RATE_LIMIT_WEBHOOK_AUTH", 60))
     if not x_api_key or not x_api_key.strip():
         raise HTTPException(401, "Missing X-API-Key header.")
     candidate_hash = hash_api_key(x_api_key.strip())
@@ -347,12 +386,16 @@ def _dispatch_approved_email(
         if clean_email not in email_provider.get_test_allowlist():
             raise HTTPException(400, "Test mode only sends to addresses listed in EMAIL_TEST_ALLOWLIST.")
 
+    try:
+        base_url = email_provider.get_public_base_url(str(request.base_url))
+    except email_provider.EmailConfigError as exc:
+        raise HTTPException(503, str(exc))
+
     allowed, limit = _consume_email_send_quota(s, user.id)
     if not allowed:
         raise HTTPException(429, f"Daily email send limit ({limit}/day) reached.")
 
     token = sign_unsubscribe_token(user.id, clean_email, lead.id)
-    base_url = email_provider.get_public_base_url(str(request.base_url))
     unsub_url = f"{base_url}/unsubscribe?token={token}"
     sender_name = email_provider.get_sender_name() or "CloseLine"
     sender_email = email_provider.get_sender_email() or "noreply@example.com"
@@ -613,7 +656,10 @@ def login(body: LoginIn, request: Request, response: Response):
     email = body.email.strip().lower()
     with Session() as s:
         user = s.query(User).filter(func.lower(User.email) == email).first()
-        if not user or not verify_password(body.password, user.password_hash):
+        if not user:
+            verify_dummy_password(body.password)
+            raise HTTPException(401, "Invalid email or password.")
+        if not verify_password(body.password, user.password_hash):
             raise HTTPException(401, "Invalid email or password.")
         user_id = user.id
         user_out = user.public_dict(env_int("DAILY_AI_DRAFT_LIMIT", 20), email_provider.get_daily_send_limit())
@@ -906,7 +952,12 @@ def upload(file: UploadFile, request: Request, user: User = Depends(require_user
     raw = file.file.read(MAX_CSV_BYTES + 1)
     if len(raw) > MAX_CSV_BYTES:
         raise HTTPException(413, "CSV file exceeds 1 MB limit.")
-    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig", "replace"))))
+    if b"\x00" in raw:
+        raise HTTPException(400, "Invalid CSV format.")
+    try:
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig", "replace"))))
+    except csv.Error:
+        raise HTTPException(400, "Invalid CSV format.")
     if len(rows) > MAX_CSV_ROWS:
         raise HTTPException(400, f"CSV exceeds {MAX_CSV_ROWS} rows limit.")
     added, updated, skipped = 0, 0, []
@@ -929,6 +980,9 @@ def upload(file: UploadFile, request: Request, user: User = Depends(require_user
 @app.post("/api/leads/{lead_id}/generate-followup")
 def regenerate(lead_id: int, request: Request, user: User = Depends(require_user)):
     rate_limiter.check("ai_draft", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_AI_DRAFT", 20))
+    # Verify ownership before checking the in-memory lock to avoid leaking lead existence/state.
+    with Session() as s:
+        find(s, lead_id, user.id)
     with _draft_lock:
         if lead_id in _drafting_ids:
             raise HTTPException(409, "A draft is already being generated for this lead.")
@@ -1154,7 +1208,8 @@ def _unsubscribe_page(title: str, body_html: str) -> str:
 
 
 @app.get("/unsubscribe")
-def unsubscribe_page(token: str = ""):
+def unsubscribe_page(request: Request, token: str = ""):
+    rate_limiter.check("unsubscribe", client_ip(request), env_int("RATE_LIMIT_UNSUBSCRIBE", 30))
     data, err = verify_unsubscribe_token(token)
     if err == "expired":
         return HTMLResponse(
@@ -1189,6 +1244,7 @@ def unsubscribe_page(token: str = ""):
 
 @app.post("/unsubscribe")
 async def unsubscribe_confirm(request: Request, token: str = ""):
+    rate_limiter.check("unsubscribe", client_ip(request), env_int("RATE_LIMIT_UNSUBSCRIBE", 30))
     form_token = ""
     if not token:
         try:
@@ -1226,10 +1282,12 @@ async def unsubscribe_confirm(request: Request, token: str = ""):
             .all()
         )
         for lead in matching:
+            already_opted_out = (lead.consent_status or "unknown") == "opted_out"
             lead.consent_status = "opted_out"
             lead.followup_due_at = None
             jobs.cancel_pending(s, uid, lead.id, "process_reminder")
-            add_activity(lead, "Unsubscribed", "Opted out via unsubscribe link", at=now)
+            if not already_opted_out:
+                add_activity(lead, "Unsubscribed", "Opted out via unsubscribe link", at=now)
         s.commit()
 
     safe_email = html.escape(email)
@@ -1244,14 +1302,20 @@ async def unsubscribe_confirm(request: Request, token: str = ""):
 
 @app.post("/api/webhooks/email/brevo")
 async def brevo_webhook(request: Request):
+    rate_limiter.check("email_webhook", client_ip(request), env_int("RATE_LIMIT_EMAIL_WEBHOOK", 120))
     if not email_provider.get_webhook_secret():
         raise HTTPException(503, "Email webhook endpoint is disabled until EMAIL_WEBHOOK_SECRET is set.")
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_WEBHOOK_BYTES:
+        raise HTTPException(413, "Webhook payload too large.")
     raw_body = await request.body()
+    if len(raw_body) > MAX_WEBHOOK_BYTES:
+        raise HTTPException(413, "Webhook payload too large.")
     sig = request.headers.get("X-CloseLine-Signature") or request.headers.get("X-Brevo-Signature")
     if not email_provider.verify_webhook_signature(raw_body, sig):
         raise HTTPException(401, "Invalid webhook signature.")
     try:
-        parsed = __import__("json").loads(raw_body.decode("utf-8"))
+        parsed = json.loads(raw_body.decode("utf-8"))
     except Exception:
         raise HTTPException(400, "Invalid JSON payload.")
 
@@ -1267,13 +1331,11 @@ async def brevo_webhook(request: Request):
             recip = str(ev.get("email") or "").strip().lower()
             send_row = None
             if msg_id:
-                send_row = (
-                    s.query(EmailSend)
-                    .filter(EmailSend.message_id == msg_id)
-                    .order_by(EmailSend.id.desc())
-                    .first()
-                )
-            if send_row is None and recip:
+                q = s.query(EmailSend).filter(EmailSend.message_id == msg_id)
+                if recip:
+                    q = q.filter(EmailSend.recipient_email == recip)
+                send_row = q.order_by(EmailSend.id.desc()).first()
+            elif recip:
                 send_row = (
                     s.query(EmailSend)
                     .filter(EmailSend.recipient_email == recip)
@@ -1290,10 +1352,12 @@ async def brevo_webhook(request: Request):
             if not lead:
                 continue
             if event_type == "delivered":
-                send_row.status = "delivered"
-                add_activity(lead, "Email delivered", "Delivery confirmed by provider webhook", at=now)
-                processed += 1
+                if send_row.status == "sent":
+                    send_row.status = "delivered"
+                    add_activity(lead, "Email delivered", "Delivery confirmed by provider webhook", at=now)
+                    processed += 1
             elif event_type in ("hard_bounce", "soft_bounce", "blocked", "invalid_email", "spam", "unsubscribed"):
+                was_already_suppressed_event = send_row.status in ("bounced", "unsubscribed")
                 send_row.status = "unsubscribed" if event_type == "unsubscribed" else "bounced"
                 target_email = recip or send_row.recipient_email
                 _add_suppression(
@@ -1307,23 +1371,25 @@ async def brevo_webhook(request: Request):
                     lead.consent_status = "opted_out"
                 lead.followup_due_at = None
                 jobs.cancel_pending(s, send_row.owner_id, lead.id, "process_reminder")
-                if event_type == "unsubscribed":
-                    add_activity(lead, "Unsubscribed", "Unsubscribed via provider webhook", at=now)
-                else:
-                    add_activity(
-                        lead,
-                        "Email bounced",
-                        f"Delivery failed ({event_type}); address added to suppression list",
-                        at=now,
-                    )
-                processed += 1
+                if not was_already_suppressed_event:
+                    if event_type == "unsubscribed":
+                        add_activity(lead, "Unsubscribed", "Unsubscribed via provider webhook", at=now)
+                    else:
+                        add_activity(
+                            lead,
+                            "Email bounced",
+                            f"Delivery failed ({event_type}); address added to suppression list",
+                            at=now,
+                        )
+                    processed += 1
         s.commit()
     return {"processed": processed}
 
 
 @app.post("/api/demo/reset")
-def reset_demo(user: User = Depends(require_user)):
+def reset_demo(request: Request, user: User = Depends(require_user)):
     """Clears only the logged-in user's leads and re-seeds 25 synthetic demo leads for them."""
+    rate_limiter.check("demo_reset", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_DEMO_RESET", 10))
     with Session() as s:
         s.query(EmailSend).filter(EmailSend.owner_id == user.id).delete()
         s.query(Job).filter(Job.owner_id == user.id).delete()
