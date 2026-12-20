@@ -2482,5 +2482,33 @@ class TestCRMImportAndExport(_IsolatedAppTestCase):
         self.assertTrue(alice_row["company_name"].startswith("'="))
 
 
+class TestViteFrontendServing(_IsolatedAppTestCase):
+    def test_app_serves_vite_build_and_assets_and_blocks_traversal(self):
+        import re
+
+        dist_index = self.main_mod.FRONTEND_DIST_DIR / "index.html"
+        self.assertTrue(dist_index.is_file(), "frontend/dist/index.html must be built before running this test")
+
+        with self._new_client() as c:
+            landing = c.get("/")
+            self.assertEqual(landing.status_code, 200)
+
+            app_resp = c.get("/app")
+            self.assertEqual(app_resp.status_code, 200)
+            self.assertIn("/app/assets/", app_resp.text)
+
+            asset_urls = re.findall(r'(?:src|href)="(/app/assets/[^"]+)"', app_resp.text)
+            self.assertGreaterEqual(len(asset_urls), 2)
+            for url in asset_urls:
+                ar = c.get(url)
+                self.assertEqual(ar.status_code, 200, url)
+                self.assertGreater(len(ar.content), 0, url)
+                self.assertIn("immutable", ar.headers.get("cache-control", ""))
+
+            # Traversal outside frontend/dist/assets is rejected
+            trav = c.get("/app/assets/../../app/main.py")
+            self.assertEqual(trav.status_code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()

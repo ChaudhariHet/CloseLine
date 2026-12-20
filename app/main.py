@@ -1,6 +1,7 @@
 import csv, hmac, html, io, json, os, random, statistics, threading, uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -615,14 +616,40 @@ def health():
         raise HTTPException(503, "Database unavailable")
 
 
+ROOT_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
+FRONTEND_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
+
+
 @app.get("/")
 def landing():
-    return FileResponse("static/landing.html")
+    return FileResponse(ROOT_DIR / "static" / "landing.html")
 
 
 @app.get("/app")
 def dashboard():
-    return FileResponse("static/index.html")
+    built = FRONTEND_DIST_DIR / "index.html"
+    if built.is_file():
+        return FileResponse(built)
+    return FileResponse(ROOT_DIR / "static" / "index.html")
+
+
+@app.get("/app/assets/{asset_path:path}")
+def frontend_asset(asset_path: str):
+    assets_root = FRONTEND_ASSETS_DIR.resolve()
+    if not assets_root.is_dir():
+        raise HTTPException(404, "Asset not found")
+    candidate = (assets_root / asset_path).resolve()
+    try:
+        candidate.relative_to(assets_root)
+    except ValueError:
+        raise HTTPException(404, "Asset not found")
+    if not candidate.is_file():
+        raise HTTPException(404, "Asset not found")
+    return FileResponse(
+        candidate,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 @app.post("/api/auth/signup")

@@ -75,7 +75,7 @@ Scoring in [app/scoring.py](app/scoring.py) is deterministic and rule-based, not
 
 ```mermaid
 flowchart TD
-    Browser["Browser UI (static/landing.html, static/index.html)"] -->|"Session cookie /api/*"| API["FastAPI App (app/main.py)"]
+    Browser["Browser UI (static/landing.html, frontend/dist at /app)"] -->|"Session cookie /api/*"| API["FastAPI App (app/main.py)"]
     Webhook["External Client (X-API-Key)"] -->|"POST /api/leads/ingest"| API
     API --> Auth["Security & Rate Limiter (app/security.py)"]
     API --> Scoring["Rule-Based Scoring (app/scoring.py)"]
@@ -99,7 +99,7 @@ flowchart TD
 | Database & ORM | SQLAlchemy 2, SQLite (default), PostgreSQL (`psycopg[binary]`) |
 | LLM Integration | Google Gemini REST API via `httpx` |
 | Email Delivery | Generic `EmailProvider` ABC + Brevo HTTP API via `httpx` (`EMAIL_MODE=simulated|test|live`) |
-| Frontend | No-build React 18, `htm`, Tailwind CSS via CDN (`static/landing.html`, `static/index.html`) |
+| Frontend | Vite + React 18 + Tailwind CSS (`frontend/`, built to `frontend/dist` and served at `/app`); landing page at `/` (`static/landing.html`) |
 | Testing & Deployment | `pytest`, `TestClient`, `Dockerfile`, `render.yaml` |
 
 ## Quick Start
@@ -126,7 +126,24 @@ cp .env.example .env
 uvicorn app.main:app --reload --env-file .env
 ```
 
-Open `http://localhost:8000/` for the landing page and `http://localhost:8000/app` for the dashboard. For Render deployment with PostgreSQL, see [Dockerfile](Dockerfile) and [render.yaml](render.yaml) (which uses `/health` for health checks and normalizes `postgres://` and `postgresql://` URLs to `postgresql+psycopg://`).
+Open `http://localhost:8000/` for the landing page and `http://localhost:8000/app` for the dashboard. For Render deployment with PostgreSQL, see [Dockerfile](Dockerfile) and [render.yaml](render.yaml) (which builds `frontend/dist` in a Node stage, uses `/health` for health checks, and normalizes `postgres://` and `postgresql://` URLs to `postgresql+psycopg://`).
+
+### Frontend Build & Dev Workflow
+
+```powershell
+cd frontend
+npm ci
+npm run build   # outputs frontend/dist served by FastAPI at /app
+```
+
+For hot-reloading frontend development while the FastAPI backend runs on port `8000`:
+
+```powershell
+cd frontend
+npm run dev     # Vite dev server on http://localhost:5173 (proxies /api, /unsubscribe, /health to :8000)
+```
+
+If `frontend/dist/index.html` is not present locally, `GET /app` falls back to `static/index.html`.
 
 ### Environment Variables (`.env.example`)
 
@@ -207,7 +224,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 - **Assumed scoring weights (not trained)**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not trained on historical close data. The **Outcomes** calibration report is strictly advisory, requires at least 50 closed non-synthetic leads before suggesting adjustments, warns that small samples are unreliable, excludes seeded demo/sample leads, and never changes weights automatically.
 - **AI drafts require human review**: Regex checks in `check_draft_safety` catch common pricing, percentage, and reply/open patterns, but are not exhaustive and cannot guarantee factual accuracy.
 - **No OAuth CRM sync**: CloseLine maps incoming HubSpot-style and Salesforce-style webhook payloads at `POST /api/leads/ingest` and exports per-user CSVs via `GET /api/leads/export`, but it does not implement OAuth sync. **Live CRM sync needs a registered app for each CRM** (for example, a HubSpot app and a Salesforce Connected App) with OAuth credentials and permissions.
-- **Single-process worker, limits, and CDN assets**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE` and stale `running` locks expire after `JOB_STALE_SECONDS`, while startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent) and `last_error` stores only exception class names or safe internal messages (never raw exception text). In-memory sliding-window rate limits also assume a single process, and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
+- **Single-process worker, limits, and landing-page CDN**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE` and stale `running` locks expire after `JOB_STALE_SECONDS`, while startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent) and `last_error` stores only exception class names or safe internal messages (never raw exception text). In-memory sliding-window rate limits also assume a single process. The `/app` dashboard is bundled with Vite (no runtime CDN scripts), while `static/landing.html` at `/` still loads Tailwind CSS from CDN.
 
 ## Roadmap
 
