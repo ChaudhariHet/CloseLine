@@ -38,6 +38,7 @@ CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (F
 - **3-day follow-up reminders**: Schedules a second follow-up 3 days after a simulated first send, exposes a **Follow-ups due** queue, stops reminders automatically when a lead moves to `Qualified` or `Closed`, and includes a **Demo: make due now** trigger.
 - **Lead stages and activity timeline**: Tracks `New`, `Contacted`, `Qualified`, and `Closed` stages (editable in the panel and filterable in lists) alongside a persisted per-lead activity timeline.
 - **Real database analytics**: Calculates counts by tier, stage, and source, waiting > 24h count, due reminders, and median capture-to-first-approved duration directly from SQLite or PostgreSQL.
+- **Outcomes and scoring calibration**: Requires a `won`/`lost` outcome and reason when moving a lead to `Closed`, provides an owner-scoped **Outcomes** view with conversion rates by tier, source, and each scoring reason, and shows an advisory-only calibration report only once at least 50 closed, non-synthetic leads exist (seeded demo and sample leads are marked synthetic and excluded; scoring weights are never changed automatically).
 - **Database-backed job queue**: Persists background work in a SQL `jobs` table (`type`, `payload`, `owner_id`, `status`, `attempts`, `run_at`, `last_error`) processed by an in-process worker thread started with the app, with exponential backoff retries, stale-lock reaping, sanitized `last_error` recording (exception type or safe internal message only), and recovery of pending/interrupted jobs on restart (no Redis, Celery, or external broker).
 - **Multi-user isolation and webhook ingestion**: Supports invite-code signup (`SIGNUP_CODE`), `bcrypt` password hashing, signed `HttpOnly` session cookies (`SECRET_KEY` / `SESSION_SECRET`), per-user `X-API-Key` webhook ingestion with key rotation, email deduplication per owner, CSV upload (up to 1 MB / 500 rows), **Try it live** testing, **Reset demo data** per account, sliding-window rate limits, daily AI draft caps, and dark/light themes.
 
@@ -161,13 +162,14 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 | `POST` | `/api/auth/api-key/rotate` | Session cookie | Rotates the user's webhook API key and returns the new key once |
 | `GET` | `/api/leads` | Session cookie | Lists the logged-in user's leads sorted by score descending |
 | `GET` | `/api/analytics` | Session cookie | Computes tier, stage, source, overdue, and median approval metrics |
+| `GET` | `/api/analytics/outcomes` | Session cookie | Computes owner-scoped win/loss conversion rates by tier, source, and scoring reason plus an advisory calibration report (requires ≥ 50 non-synthetic closed leads) |
 | `POST` | `/api/leads/ingest` | `X-API-Key` | Webhook endpoint to ingest, score, and deduplicate a lead by email |
 | `POST` | `/api/leads/try-live` | Session cookie | Ingests a lead from the **Try it live** form and drafts immediately |
 | `POST` | `/api/leads/sample` | Session cookie | Generates and stores one synthetic sample lead |
 | `POST` | `/api/leads/upload-csv` | Session cookie | Imports and deduplicates leads from a CSV (max 1 MB, 500 rows) |
 | `POST` | `/api/leads/{lead_id}/generate-followup` | Session cookie | Generates or regenerates the first email draft |
 | `POST` | `/api/leads/{lead_id}/send-followup` | Session cookie | Approves and records a simulated first send, sets stage/3-day reminder |
-| `PATCH` | `/api/leads/{lead_id}/stage` | Session cookie | Updates lead stage (`New`, `Contacted`, `Qualified`, `Closed`) |
+| `PATCH` | `/api/leads/{lead_id}/stage` | Session cookie | Updates lead stage (`New`, `Contacted`, `Qualified`, `Closed`); requires `outcome` (`won`/`lost`) and `outcome_reason` when moving to `Closed` |
 | `POST` | `/api/leads/{lead_id}/generate-second-followup` | Session cookie | Generates or regenerates the second follow-up email draft |
 | `POST` | `/api/leads/{lead_id}/send-second-followup` | Session cookie | Approves and records a simulated second send and clears the reminder |
 | `POST` | `/api/leads/{lead_id}/make-due-now` | Session cookie | Demo helper that sets a scheduled follow-up reminder as due immediately |
@@ -180,7 +182,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 - **Simulated email sending**: Approving a first or second draft records timestamps, status, and timeline events in the database only; no real email is delivered.
 - **Simulated behaviour signals**: **Try it live** fields (`website_visits`, `pricing_page_views`, `last_active_days`) are entered manually rather than collected from live web analytics.
 - **Synthetic seed data**: Each new account and **Reset demo data** action seeds 25 synthetic leads with randomized attributes and capture times in the last 48 hours.
-- **Assumed scoring weights**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not calibrated from historical close data.
+- **Assumed scoring weights (not trained)**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not trained on historical close data. The **Outcomes** calibration report is strictly advisory, requires at least 50 closed non-synthetic leads before suggesting adjustments, warns that small samples are unreliable, excludes seeded demo/sample leads, and never changes weights automatically.
 - **AI drafts require human review**: Regex checks in `check_draft_safety` catch common pricing, percentage, and reply/open patterns, but are not exhaustive and cannot guarantee factual accuracy.
 - **Single-process worker, limits, and CDN assets**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE` and stale `running` locks expire after `JOB_STALE_SECONDS`, while startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent) and `last_error` stores only exception class names or safe internal messages (never raw exception text). In-memory sliding-window rate limits also assume a single process, and the frontend requires internet access to load React, `htm`, and Tailwind CSS from CDNs.
 
@@ -189,7 +191,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 - Company-level workspaces with shared team queues and role-based permissions.
 - Real email delivery (SMTP or transactional provider) with bounce and unsubscribe handling.
 - Bidirectional CRM integrations to sync leads, stages, and approved activity logs.
-- Scoring weights calibrated from real conversion and closed-won outcomes.
+- Human-reviewed scoring weight profiles and A/B validation once sufficient real outcome data accumulates.
 
 ## Author
 

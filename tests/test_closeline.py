@@ -944,5 +944,357 @@ class TestJobQueue(_IsolatedAppTestCase):
         self.assertIn("_FatalError", "\n".join(cm2.output))
 
 
+class TestOutcomesAndCalibration(_IsolatedAppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self._new_client()
+        r = self._signup(self.client, "outcomes@example.com")
+        self.assertEqual(r.status_code, 200)
+        self.api_key = r.json()["api_key"]
+
+    def tearDown(self):
+        self.client.close()
+
+    def _lead_payload(self, email, **overrides):
+        base = {
+            "full_name": "Priya Nair",
+            "email": email,
+            "company_name": "Acme FinTech",
+            "company_size": 500,
+            "industry": "FinTech",
+            "job_title": "VP Marketing",
+            "lead_source": "inbound",
+            "website_visits": 12,
+            "pricing_page_views": 3,
+            "last_active_days": 2,
+        }
+        base.update(overrides)
+        return base
+
+    def test_closed_requires_outcome_and_reason_and_reopen_clears(self):
+        lead_id = self.client.get("/api/leads").json()[0]["id"]
+        # Seeded leads are marked synthetic
+        self.assertTrue(self.client.get("/api/leads").json()[0]["is_synthetic"])
+
+        # Missing outcome -> 400
+        self.assertEqual(
+            self.client.patch(f"/api/leads/{lead_id}/stage", json={"stage": "Closed"}).status_code,
+            400,
+        )
+        # Missing / blank reason -> 400
+        self.assertEqual(
+            self.client.patch(
+                f"/api/leads/{lead_id}/stage",
+                json={"stage": "Closed", "outcome": "won", "outcome_reason": "   "},
+            ).status_code,
+            400,
+        )
+
+        # Valid close stops reminders and records outcome + closed_at
+        self.client.post(f"/api/leads/{lead_id}/send-followup", json={"subject": "S", "body": "B"})
+        closed = self.client.patch(
+            f"/api/leads/{lead_id}/stage",
+            json={"stage": "Closed", "outcome": "won", "outcome_reason": "Signed annual plan"},
+        )
+        self.assertEqual(closed.status_code, 200)
+        d = closed.json()
+        self.assertEqual(d["stage"], "Closed")
+        self.assertEqual(d["outcome"], "won")
+        self.assertEqual(d["outcome_reason"], "Signed annual plan")
+        self.assertIsNotNone(d["closed_at"])
+        self.assertIsNone(d["followup_due_at"])
+
+        # Updating outcome while staying Closed keeps closed_at and records activity
+        updated = self.client.patch(
+            f"/api/leads/{lead_id}/stage",
+            json={"stage": "Closed", "outcome": "lost", "outcome_reason": "Budget frozen"},
+        ).json()
+        self.assertEqual(updated["outcome"], "lost")
+        self.assertEqual(updated["outcome_reason"], "Budget frozen")
+        self.assertEqual(updated["closed_at"], d["closed_at"])
+        self.assertTrue(any(a.get("event") == "Outcome updated" for a in updated["activities"]))
+
+        # Reopening clears outcome fields
+        reopened = self.client.patch(f"/api/leads/{lead_id}/stage", json={"stage": "Contacted"}).json()
+        self.assertIsNone(reopened["outcome"])
+        self.assertIsNone(reopened["outcome_reason"])
+        self.assertIsNone(reopened["closed_at"])
+
+    def test_outcomes_analytics_updates_and_calibration_insufficient_data(self):
+        # Initially no closed leads
+        o0 = self.client.get("/api/analytics/outcomes").json()
+        self.assertEqual(o0["closed_count"], 0)
+        self.assertIsNone(o0["win_rate"])
+        self.assertFalse(o0["calibration"]["has_enough_data"])
+        self.assertEqual(o0["calibration"]["suggestions"], [])
+        self.assertIn("not enough data", o0["calibration"]["warning"].lower())
+
+        # Ingest two real (non-synthetic) leads and close one won, one lost
+        l1 = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json=self._lead_payload("won1@example.com", lead_source="demo"),
+        ).json()
+        l2 = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json=self._lead_payload(
+                "lost1@example.com",
+                company_size=20,
+                industry="Education",
+                job_title="Analyst",
+                lead_source="web",
+                website_visits=1,
+                pricing_page_views=0,
+                last_active_days=40,
+            ),
+        ).json()
+        self.assertFalse(l1["is_synthetic"])
+        self.assertFalse(l2["is_synthetic"])
+
+        self.assertEqual(
+            self.client.patch(
+                f"/api/leads/{l1['id']}/stage",
+                json={"stage": "Closed", "outcome": "won", "outcome_reason": "Fast ROI"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/leads/{l2['id']}/stage",
+                json={"stage": "Closed", "outcome": "lost", "outcome_reason": "No budget"},
+            ).status_code,
+            200,
+        )
+
+        o1 = self.client.get("/api/analytics/outcomes").json()
+        self.assertEqual(o1["closed_count"], 2)
+        self.assertEqual(o1["won_count"], 1)
+        self.assertEqual(o1["lost_count"], 1)
+        self.assertEqual(o1["win_rate"], 0.5)
+        self.assertEqual(o1["non_synthetic_closed_count"], 2)
+        self.assertEqual(o1["synthetic_closed_count"], 0)
+        self.assertEqual(o1["by_tier"]["Hot"]["won"], 1)
+        self.assertEqual(o1["by_tier"]["Hot"]["win_rate"], 1.0)
+        self.assertEqual(o1["by_tier"]["Cold"]["lost"], 1)
+        self.assertEqual(o1["by_tier"]["Cold"]["win_rate"], 0.0)
+        self.assertEqual(o1["by_source"]["demo"]["won"], 1)
+        self.assertEqual(o1["by_source"]["web"]["lost"], 1)
+
+        reasons = {r["key"]: r for r in o1["by_reason"]}
+        self.assertEqual(reasons["pricing_page_views"]["won"], 1)
+        self.assertEqual(reasons["pricing_page_views"]["closed"], 1)
+        self.assertEqual(reasons["decision_maker"]["won"], 1)
+
+        cal = o1["calibration"]
+        self.assertEqual(cal["min_sample_size"], 50)
+        self.assertEqual(cal["sample_size"], 2)
+        self.assertFalse(cal["has_enough_data"])
+        self.assertFalse(cal["auto_applied"])
+        self.assertEqual(cal["suggestions"], [])
+        self.assertIn("not enough data", cal["warning"].lower())
+        self.assertIn("unreliable", cal["warning"].lower())
+
+    def test_calibration_excludes_synthetic_and_suggests_at_50_non_synthetic_without_mutating_weights(self):
+        from app.scoring import score_lead
+
+        hot_data = {
+            "company_size": 500,
+            "industry": "FinTech",
+            "job_title": "VP Marketing",
+            "pricing_page_views": 3,
+            "website_visits": 12,
+            "last_active_days": 2,
+        }
+        score_before, tier_before, _ = score_lead(hot_data)
+
+        # Close all 25 seeded synthetic leads
+        seed_leads = self.client.get("/api/leads").json()
+        for l in seed_leads:
+            r = self.client.patch(
+                f"/api/leads/{l['id']}/stage",
+                json={"stage": "Closed", "outcome": "won", "outcome_reason": "Demo"},
+            )
+            self.assertEqual(r.status_code, 200)
+
+        # Also add a sample lead (synthetic) and close it
+        sample_lead = self.client.post("/api/leads/sample").json()
+        self.assertTrue(sample_lead["is_synthetic"])
+        self.client.patch(
+            f"/api/leads/{sample_lead['id']}/stage",
+            json={"stage": "Closed", "outcome": "won", "outcome_reason": "Sample"},
+        )
+
+        # Add 49 non-synthetic closed leads -> still under 50
+        with self.db_mod.Session() as s:
+            owner = s.query(self.db_mod.User).filter_by(email="outcomes@example.com").first()
+            for i in range(49):
+                won = i < 25
+                s.add(
+                    self.db_mod.Lead(
+                        owner_id=owner.id,
+                        full_name=f"Real {i}",
+                        email=f"real{i}@example.com",
+                        company_name="Acme",
+                        company_size=500 if won else 20,
+                        industry="FinTech" if won else "Education",
+                        job_title="VP Sales" if won else "Analyst",
+                        lead_source="inbound",
+                        website_visits=10 if won else 1,
+                        pricing_page_views=3 if won else 0,
+                        last_active_days=2 if won else 40,
+                        score=90 if won else 5,
+                        tier="Hot" if won else "Cold",
+                        status="sent",
+                        stage="Closed",
+                        outcome="won" if won else "lost",
+                        outcome_reason="Real outcome",
+                        is_synthetic=False,
+                    )
+                )
+            s.commit()
+
+        o49 = self.client.get("/api/analytics/outcomes").json()
+        self.assertEqual(o49["calibration"]["excluded_synthetic_count"], 26)
+        self.assertEqual(o49["calibration"]["sample_size"], 49)
+        self.assertFalse(o49["calibration"]["has_enough_data"])
+        self.assertEqual(o49["calibration"]["suggestions"], [])
+
+        # Add 50th non-synthetic closed lead -> suggestions appear, never auto-applied
+        with self.db_mod.Session() as s:
+            owner = s.query(self.db_mod.User).filter_by(email="outcomes@example.com").first()
+            s.add(
+                self.db_mod.Lead(
+                    owner_id=owner.id,
+                    full_name="Real 49",
+                    email="real49@example.com",
+                    company_name="Acme",
+                    company_size=20,
+                    industry="Education",
+                    job_title="Analyst",
+                    lead_source="inbound",
+                    website_visits=1,
+                    pricing_page_views=0,
+                    last_active_days=40,
+                    score=5,
+                    tier="Cold",
+                    status="sent",
+                    stage="Closed",
+                    outcome="lost",
+                    outcome_reason="Real outcome",
+                    is_synthetic=False,
+                )
+            )
+            s.commit()
+
+        o50 = self.client.get("/api/analytics/outcomes").json()
+        cal = o50["calibration"]
+        self.assertEqual(cal["sample_size"], 50)
+        self.assertTrue(cal["has_enough_data"])
+        self.assertFalse(cal["auto_applied"])
+        self.assertGreater(len(cal["suggestions"]), 0)
+        self.assertIn("unreliable", cal["warning"].lower())
+
+        # Scoring weights were NOT mutated
+        score_after, tier_after, _ = score_lead(hot_data)
+        self.assertEqual(score_after, score_before)
+        self.assertEqual(tier_after, tier_before)
+
+    def test_outcomes_scoped_to_owner_and_requires_auth(self):
+        anon = self._new_client()
+        self.assertEqual(anon.get("/api/analytics/outcomes").status_code, 401)
+        anon.close()
+
+        other = self._new_client()
+        self.assertEqual(self._signup(other, "other_out@example.com").status_code, 200)
+
+        lead_a = self.client.post(
+            "/api/leads/ingest",
+            headers={"X-API-Key": self.api_key},
+            json=self._lead_payload("owner_a@example.com"),
+        ).json()
+        self.client.patch(
+            f"/api/leads/{lead_a['id']}/stage",
+            json={"stage": "Closed", "outcome": "won", "outcome_reason": "Signed"},
+        )
+
+        # Other user sees 0 closed outcomes and cannot close owner A's lead
+        other_out = other.get("/api/analytics/outcomes").json()
+        self.assertEqual(other_out["closed_count"], 0)
+        self.assertEqual(
+            other.patch(
+                f"/api/leads/{lead_a['id']}/stage",
+                json={"stage": "Closed", "outcome": "lost", "outcome_reason": "Nope"},
+            ).status_code,
+            404,
+        )
+        other.close()
+
+    def test_legacy_db_migration_preserves_data_and_adds_outcome_columns(self):
+        from sqlalchemy import create_engine, inspect, text
+
+        tmp_dir = tempfile.mkdtemp()
+        legacy_path = os.path.join(tmp_dir, "legacy.db")
+        eng = create_engine("sqlite:///" + legacy_path.replace("\\", "/"))
+        try:
+            with eng.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE leads (
+                            id INTEGER PRIMARY KEY,
+                            full_name VARCHAR,
+                            email VARCHAR,
+                            company_name VARCHAR,
+                            industry VARCHAR,
+                            job_title VARCHAR,
+                            lead_source VARCHAR,
+                            company_size INTEGER,
+                            website_visits INTEGER,
+                            pricing_page_views INTEGER,
+                            last_active_days INTEGER,
+                            score INTEGER,
+                            tier VARCHAR,
+                            score_reasons JSON,
+                            generated_email_subject TEXT,
+                            generated_email_body TEXT,
+                            status VARCHAR,
+                            created_at DATETIME
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO leads (id, full_name, email, company_name, industry, job_title,
+                            lead_source, company_size, website_visits, pricing_page_views,
+                            last_active_days, score, tier, status, created_at)
+                        VALUES (1, 'Legacy Lead', 'legacy@example.com', 'Old Co', 'SaaS', 'VP Sales',
+                            'web', 300, 5, 2, 3, 75, 'Hot', 'new', '2026-01-01 00:00:00')
+                        """
+                    )
+                )
+
+            self.db_mod.init_db(eng)
+            cols = {c["name"] for c in inspect(eng).get_columns("leads")}
+            for expected in ("outcome", "outcome_reason", "closed_at", "is_synthetic"):
+                self.assertIn(expected, cols)
+
+            with eng.connect() as conn:
+                row = conn.execute(text("SELECT full_name, stage, outcome, is_synthetic FROM leads WHERE id = 1")).fetchone()
+            self.assertEqual(row[0], "Legacy Lead")
+            self.assertEqual(row[1], "New")
+            self.assertIsNone(row[2])
+            self.assertEqual(row[3], 0)
+        finally:
+            eng.dispose()
+            try:
+                os.remove(legacy_path)
+                os.rmdir(tmp_dir)
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -104,3 +104,148 @@ def score_gap(d):
 
     suggestions.sort(key=lambda x: (0 if x["category"] == "intent" else 1, -x["max_gain"]))
     return {"next_tier": next_tier, "points_needed": needed, "suggestions": suggestions}
+
+
+MIN_CALIBRATION_SAMPLE = 50
+
+SCORING_SIGNALS = (
+    {"key": "company_size_1000_plus", "label": "Company size: 1,000+ employees", "category": "fit", "current_points": 15, "max_points": 15},
+    {"key": "company_size_200_999", "label": "Company size: 200–999 employees", "category": "fit", "current_points": 12, "max_points": 15},
+    {"key": "company_size_50_199", "label": "Company size: 50–199 employees", "category": "fit", "current_points": 8, "max_points": 15},
+    {"key": "company_size_1_49", "label": "Company size: 1–49 employees", "category": "fit", "current_points": 3, "max_points": 15},
+    {"key": "target_industry", "label": "Target industry", "category": "fit", "current_points": 10, "max_points": 10},
+    {"key": "decision_maker", "label": "Decision-maker role", "category": "fit", "current_points": 15, "max_points": 15},
+    {"key": "manager_level", "label": "Manager-level role", "category": "fit", "current_points": 8, "max_points": 15},
+    {"key": "pricing_page_views", "label": "Pricing page views", "category": "intent", "current_points": 10, "max_points": 30},
+    {"key": "website_visits", "label": "Website visits", "category": "intent", "current_points": 1, "max_points": 15},
+    {"key": "active_within_7d", "label": "Active within 7 days", "category": "intent", "current_points": 15, "max_points": 15},
+    {"key": "active_8_30d", "label": "Active 8–30 days ago", "category": "intent", "current_points": 7, "max_points": 15},
+)
+
+
+def matched_signals(d):
+    """Return canonical scoring signal keys that fire for a lead dict."""
+    keys = []
+    size = d["company_size"]
+    if size >= 1000:
+        keys.append("company_size_1000_plus")
+    elif size >= 200:
+        keys.append("company_size_200_999")
+    elif size >= 50:
+        keys.append("company_size_50_199")
+    else:
+        keys.append("company_size_1_49")
+
+    if (d.get("industry") or "").lower() in TARGETS:
+        keys.append("target_industry")
+
+    title = (d.get("job_title") or "").lower()
+    if re.search(r"\b(vp|director|founder|head|chief|ceo|cto|cmo)\b", title):
+        keys.append("decision_maker")
+    elif "manager" in title:
+        keys.append("manager_level")
+
+    if d.get("pricing_page_views"):
+        keys.append("pricing_page_views")
+    if d.get("website_visits"):
+        keys.append("website_visits")
+
+    days = d["last_active_days"]
+    if days <= 7:
+        keys.append("active_within_7d")
+    elif days <= 30:
+        keys.append("active_8_30d")
+
+    return keys
+
+
+def build_calibration_report(closed_leads):
+    """Build an advisory-only weight calibration report. Never modifies scoring weights."""
+    excluded_synthetic_count = sum(1 for l in closed_leads if l.get("is_synthetic"))
+    eligible = [l for l in closed_leads if not l.get("is_synthetic") and l.get("outcome") in ("won", "lost")]
+    sample_size = len(eligible)
+    won_count = sum(1 for l in eligible if l["outcome"] == "won")
+    lost_count = sample_size - won_count
+    baseline_win_rate = round(won_count / sample_size, 4) if sample_size else None
+    has_enough_data = sample_size >= MIN_CALIBRATION_SAMPLE
+
+    if not has_enough_data:
+        warning = (
+            f"Not enough data to suggest weight changes: {sample_size} of {MIN_CALIBRATION_SAMPLE} "
+            "required closed, non-synthetic leads recorded. Small samples are unreliable, and scoring "
+            "weights are never changed automatically."
+        )
+    else:
+        warning = (
+            "Small or skewed samples can be unreliable. These suggestions are advisory only — "
+            "CloseLine never changes scoring weights automatically."
+        )
+
+    suggestions = []
+    if has_enough_data:
+        eligible_signals = [(l, set(matched_signals(l))) for l in eligible]
+        for sig in SCORING_SIGNALS:
+            key = sig["key"]
+            with_sig = [l for l, ks in eligible_signals if key in ks]
+            without_sig = [l for l, ks in eligible_signals if key not in ks]
+            if len(with_sig) < 5 or len(without_sig) < 5:
+                continue
+            wr_with = sum(1 for l in with_sig if l["outcome"] == "won") / len(with_sig)
+            wr_without = sum(1 for l in without_sig if l["outcome"] == "won") / len(without_sig)
+            lift = wr_with - wr_without
+            cur = sig["current_points"]
+            if lift >= 0.10:
+                delta = 1 if cur == 1 else (3 if lift >= 0.25 else 2)
+                suggested = cur + delta
+                suggestions.append({
+                    "key": key,
+                    "label": sig["label"],
+                    "category": sig["category"],
+                    "current_points": cur,
+                    "suggested_points": suggested,
+                    "direction": "increase",
+                    "sample_with": len(with_sig),
+                    "sample_without": len(without_sig),
+                    "win_rate_with": round(wr_with, 4),
+                    "win_rate_without": round(wr_without, 4),
+                    "lift": round(lift, 4),
+                    "rationale": (
+                        f"Win rate is {round(wr_with * 100, 1)}% with this signal vs "
+                        f"{round(wr_without * 100, 1)}% without it (n={len(with_sig)})."
+                    ),
+                })
+            elif lift <= -0.10:
+                delta = 1 if cur == 1 else (3 if lift <= -0.25 else 2)
+                suggested = max(0, cur - delta)
+                if suggested < cur:
+                    suggestions.append({
+                        "key": key,
+                        "label": sig["label"],
+                        "category": sig["category"],
+                        "current_points": cur,
+                        "suggested_points": suggested,
+                        "direction": "decrease",
+                        "sample_with": len(with_sig),
+                        "sample_without": len(without_sig),
+                        "win_rate_with": round(wr_with, 4),
+                        "win_rate_without": round(wr_without, 4),
+                        "lift": round(lift, 4),
+                        "rationale": (
+                            f"Win rate is {round(wr_with * 100, 1)}% with this signal vs "
+                            f"{round(wr_without * 100, 1)}% without it (n={len(with_sig)})."
+                        ),
+                    })
+        suggestions.sort(key=lambda x: abs(x["lift"]), reverse=True)
+
+    return {
+        "min_sample_size": MIN_CALIBRATION_SAMPLE,
+        "sample_size": sample_size,
+        "won_count": won_count,
+        "lost_count": lost_count,
+        "excluded_synthetic_count": excluded_synthetic_count,
+        "has_enough_data": has_enough_data,
+        "baseline_win_rate": baseline_win_rate,
+        "auto_applied": False,
+        "warning": warning,
+        "suggestions": suggestions,
+    }

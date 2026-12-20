@@ -351,6 +351,8 @@
       const [revealedKey, setRevealedKey] = useState('');
       const [leads, setLeads] = useState([]);
       const [analytics, setAnalytics] = useState(null);
+      const [outcomes, setOutcomes] = useState(null);
+      const [closingLead, setClosingLead] = useState(null);
       const [tab, setTab] = useState('queue');
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState('');
@@ -391,6 +393,8 @@
         setUser(null);
         setLeads([]);
         setAnalytics(null);
+        setOutcomes(null);
+        setClosingLead(null);
         setSel(null);
         setShowAccount(false);
         setConfirmReset(false);
@@ -401,9 +405,10 @@
       async function load() {
         setError('');
         try {
-          const [rLeads, rAnalytics, rMe] = await Promise.all([
+          const [rLeads, rAnalytics, rOutcomes, rMe] = await Promise.all([
             fetch('/api/leads'),
             fetch('/api/analytics'),
+            fetch('/api/analytics/outcomes'),
             fetch('/api/auth/me')
           ]);
           if (rLeads.status === 401 || rMe.status === 401) {
@@ -415,6 +420,9 @@
           setLeads(data);
           if (rAnalytics.ok) {
             setAnalytics(await rAnalytics.json());
+          }
+          if (rOutcomes.ok) {
+            setOutcomes(await rOutcomes.json());
           }
           if (rMe.ok) {
             const meData = await rMe.json();
@@ -447,7 +455,7 @@
         })();
       }, []);
 
-      const modalOpen = Boolean(sel) || confirmReset || showAccount;
+      const modalOpen = Boolean(sel) || confirmReset || showAccount || Boolean(closingLead);
 
       useEffect(() => {
         if (!modalOpen) return;
@@ -457,7 +465,8 @@
         document.documentElement.style.overflow = 'hidden';
         function onKey(e) {
           if (e.key === 'Escape') {
-            if (confirmReset) setConfirmReset(false);
+            if (closingLead) setClosingLead(null);
+            else if (confirmReset) setConfirmReset(false);
             else if (showAccount) setShowAccount(false);
             else setSel(null);
           }
@@ -468,7 +477,7 @@
           document.documentElement.style.overflow = prevHtml;
           window.removeEventListener('keydown', onKey);
         };
-      }, [modalOpen, confirmReset, showAccount]);
+      }, [modalOpen, confirmReset, showAccount, closingLead]);
 
       async function submitAuth(e) {
         e.preventDefault();
@@ -565,14 +574,50 @@
       const post = (url, opts = {}) => request('POST', url, opts);
 
       async function changeStage(leadId, nextStage) {
+        if (nextStage === 'Closed') {
+          const target = leads.find(l => l.id === leadId) || (sel && sel.id === leadId ? sel : null);
+          if (target) {
+            setClosingLead({
+              lead: target,
+              outcome: target.outcome === 'lost' ? 'lost' : 'won',
+              reason: target.outcome_reason || '',
+              error: ''
+            });
+          }
+          return;
+        }
         const d = await request('PATCH', `/api/leads/${leadId}/stage`, {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ stage: nextStage })
         });
         if (d) {
           if (sel && sel.id === leadId) setSel(d);
-          const stopped = nextStage === 'Qualified' || nextStage === 'Closed' ? ' Follow-up reminders stopped.' : '';
+          const stopped = nextStage === 'Qualified' ? ' Follow-up reminders stopped.' : '';
           setStatusMsg(`Updated ${d.full_name} stage to ${d.stage}.${stopped}`);
+        }
+      }
+
+      async function submitCloseOutcome(e) {
+        e.preventDefault();
+        if (!closingLead || !closingLead.lead) return;
+        const reason = closingLead.reason.trim();
+        if (!reason) {
+          setClosingLead({ ...closingLead, error: 'Please enter a reason for closing this lead.' });
+          return;
+        }
+        const leadId = closingLead.lead.id;
+        const d = await request('PATCH', `/api/leads/${leadId}/stage`, {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stage: 'Closed',
+            outcome: closingLead.outcome,
+            outcome_reason: reason
+          })
+        });
+        if (d) {
+          setClosingLead(null);
+          if (sel && sel.id === leadId) setSel(d);
+          setStatusMsg(`Closed ${d.full_name} as ${d.outcome} (${d.outcome_reason}). Follow-up reminders stopped.`);
         }
       }
 
@@ -681,6 +726,7 @@
         { id: 'due', label: 'Follow-ups due', badge: dueLeads.length },
         { id: 'all', label: 'All leads', badge: leads.length },
         { id: 'analytics', label: 'Analytics' },
+        { id: 'outcomes', label: 'Outcomes', badge: outcomes && outcomes.closed_count ? outcomes.closed_count : undefined },
         { id: 'live', label: 'Try it live' }
       ];
 
@@ -911,7 +957,9 @@
                         </td>
                         <td class="py-2.5 px-4" style=${{ color: 'var(--text)' }}>${l.company_name}</td>
                         <td class="py-2.5 px-4"><${TierBadge} tier=${l.tier} score=${l.score} /></td>
-                        <td class="py-2.5 px-4 text-xs font-medium whitespace-nowrap" style=${{ color: 'var(--text)' }}>${l.stage || 'New'}</td>
+                        <td class="py-2.5 px-4 text-xs font-medium whitespace-nowrap" style=${{ color: 'var(--text)' }}>
+                          ${l.stage === 'Closed' && l.outcome ? `Closed · ${l.outcome === 'won' ? 'Won' : 'Lost'}` : (l.stage || 'New')}
+                        </td>
                         <td class="py-2.5 px-4">${renderWaitCell(l)}</td>
                         <td class="py-2.5 px-4 text-xs whitespace-nowrap" style=${{ color: 'var(--muted)' }}>${STATUS_LABEL[l.status] || l.status}</td>
                         <td class="py-2.5 px-4 text-xs font-medium whitespace-nowrap" style=${{ color: 'var(--text)' }}>${l.next_action}</td>
@@ -1176,7 +1224,7 @@
           <div class="space-y-6">
             <div class="space-y-1">
               <h1 class="text-3xl sm:text-4xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Analytics</h1>
-              <p class="text-sm" style=${{ color: 'var(--muted)' }}>Calculated strictly from current records in SQLite.</p>
+              <p class="text-sm" style=${{ color: 'var(--muted)' }}>Calculated strictly from your account's database records.</p>
             </div>
 
             ${total === 0 ? h`
@@ -1227,6 +1275,225 @@
                 ${renderBarCard('Leads by tier', ['Hot', 'Warm', 'Cold'].map(t => [t, a.by_tier[t] || 0]), total, 'var(--text)')}
                 ${renderBarCard('Leads by stage', STAGES.map(st => [st, a.by_stage[st] || 0]), total, 'var(--muted)')}
                 ${renderBarCard('Leads by source', Object.entries(a.by_source || {}), total, 'var(--text)')}
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      function fmtRate(rate) {
+        if (rate === null || rate === undefined) return 'No data';
+        return `${Math.round(rate * 100)}%`;
+      }
+
+      function renderConversionRows(rows) {
+        if (!rows || !rows.length) {
+          return h`<p class="text-xs" style=${{ color: 'var(--muted)' }}>No data recorded yet.</p>`;
+        }
+        return h`
+          <div class="space-y-3">
+            ${rows.map(row => {
+              const pct = row.win_rate === null || row.win_rate === undefined ? 0 : Math.round(row.win_rate * 100);
+              return h`
+                <div key=${row.key || row.label} class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      ${row.category && h`
+                        <span class="shrink-0 uppercase text-[10px] font-semibold px-1.5 py-0.5 rounded" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                          ${row.category}
+                        </span>
+                      `}
+                      <span class="font-medium truncate" style=${{ color: 'var(--text)' }}>${row.label}</span>
+                      ${row.current_points !== undefined && h`
+                        <span class="shrink-0 tabular-nums" style=${{ color: 'var(--muted)' }}>+${row.current_points}</span>
+                      `}
+                    </div>
+                    <span class="shrink-0 tabular-nums" style=${{ color: 'var(--muted)' }}>
+                      ${row.closed > 0 ? `${row.won}/${row.closed} won (${pct}%)` : `0 closed (${row.total_leads} total)`}
+                    </span>
+                  </div>
+                  <div class="h-2 rounded-full overflow-hidden" style=${{ backgroundColor: 'var(--bar-track)' }}>
+                    <div class="h-full rounded-full" style=${{ width: (row.closed > 0 ? pct : 0) + '%', backgroundColor: 'var(--text)' }}></div>
+                  </div>
+                </div>
+              `;
+            })}
+          </div>
+        `;
+      }
+
+      function renderOutcomes() {
+        const o = outcomes || {
+          total_leads: leads.length,
+          closed_count: 0,
+          won_count: 0,
+          lost_count: 0,
+          win_rate: null,
+          synthetic_closed_count: 0,
+          non_synthetic_closed_count: 0,
+          by_tier: {},
+          by_source: {},
+          by_reason: [],
+          recent_closed: [],
+          calibration: {
+            min_sample_size: 50,
+            sample_size: 0,
+            won_count: 0,
+            lost_count: 0,
+            excluded_synthetic_count: 0,
+            has_enough_data: false,
+            baseline_win_rate: null,
+            auto_applied: false,
+            warning: 'Not enough data to suggest weight changes: 0 of 50 required closed, non-synthetic leads recorded. Small samples are unreliable, and scoring weights are never changed automatically.',
+            suggestions: []
+          }
+        };
+        const cal = o.calibration;
+        const tierRows = ['Hot', 'Warm', 'Cold'].map(t => ({
+          key: t,
+          label: t,
+          ...(o.by_tier[t] || { total_leads: 0, closed: 0, won: 0, lost: 0, win_rate: null })
+        }));
+        const sourceRows = Object.entries(o.by_source || {}).map(([src, stats]) => ({
+          key: src,
+          label: src,
+          ...stats
+        }));
+
+        return h`
+          <div class="space-y-6">
+            <div class="space-y-1">
+              <h1 class="text-3xl sm:text-4xl font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Outcomes</h1>
+              <p class="text-sm" style=${{ color: 'var(--muted)' }}>
+                Conversion rates computed strictly from your account's database records. Close leads as Won or Lost to track outcomes.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div class="surface-card rounded-2xl p-4">
+                <div class="text-xs" style=${{ color: 'var(--muted)' }}>Closed leads</div>
+                <div class="text-3xl font-bold tabular-nums mt-1.5" style=${{ color: 'var(--text)' }}>${o.closed_count}</div>
+                <div class="text-[11px] mt-0.5 tabular-nums" style=${{ color: 'var(--muted)' }}>
+                  ${o.non_synthetic_closed_count} non-synthetic · ${o.synthetic_closed_count} synthetic
+                </div>
+              </div>
+              <div class="surface-card rounded-2xl p-4">
+                <div class="text-xs" style=${{ color: 'var(--muted)' }}>Won</div>
+                <div class="text-3xl font-bold tabular-nums mt-1.5" style=${{ color: 'var(--text)' }}>${o.won_count}</div>
+              </div>
+              <div class="surface-card rounded-2xl p-4">
+                <div class="text-xs" style=${{ color: 'var(--muted)' }}>Lost</div>
+                <div class="text-3xl font-bold tabular-nums mt-1.5" style=${{ color: 'var(--text)' }}>${o.lost_count}</div>
+              </div>
+              <div class="surface-card rounded-2xl p-4">
+                <div class="text-xs" style=${{ color: 'var(--muted)' }}>Overall win rate</div>
+                <div class="text-3xl font-bold tabular-nums mt-1.5" style=${{ color: 'var(--text)' }}>${fmtRate(o.win_rate)}</div>
+                <div class="text-[11px] mt-0.5" style=${{ color: 'var(--muted)' }}>
+                  ${o.closed_count ? `from ${o.closed_count} closed` : 'close a lead first'}
+                </div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div class="surface-card rounded-2xl p-5 space-y-3">
+                <h2 class="text-sm font-semibold" style=${{ color: 'var(--text)' }}>Conversion rate by tier</h2>
+                ${renderConversionRows(tierRows)}
+              </div>
+              <div class="surface-card rounded-2xl p-5 space-y-3">
+                <h2 class="text-sm font-semibold" style=${{ color: 'var(--text)' }}>Conversion rate by source</h2>
+                ${renderConversionRows(sourceRows)}
+              </div>
+            </div>
+
+            <div class="surface-card rounded-2xl p-5 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-sm font-semibold" style=${{ color: 'var(--text)' }}>Conversion rate by scoring reason</h2>
+                <span class="text-xs" style=${{ color: 'var(--muted)' }}>Rule-based signals (current weights)</span>
+              </div>
+              ${renderConversionRows(o.by_reason || [])}
+            </div>
+
+            <div class="surface-card rounded-2xl p-5 space-y-4">
+              <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="space-y-1">
+                  <h2 class="text-base font-bold" style=${{ color: 'var(--text)' }}>Scoring calibration report</h2>
+                  <p class="text-xs" style=${{ color: 'var(--muted)' }}>
+                    Sample size: <strong style=${{ color: 'var(--text)' }}>${cal.sample_size} / ${cal.min_sample_size}</strong> closed, non-synthetic leads
+                    ${cal.excluded_synthetic_count > 0 ? ` (${cal.excluded_synthetic_count} synthetic demo lead(s) excluded)` : ''}.
+                  </p>
+                </div>
+                <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                  Advisory only · never auto-applied
+                </span>
+              </div>
+
+              <div class="rounded-xl p-3.5 text-xs leading-relaxed" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text)' }}>
+                ${cal.warning}
+              </div>
+
+              ${!cal.has_enough_data ? h`
+                <p class="text-xs" style=${{ color: 'var(--muted)' }}>
+                  Weight adjustment suggestions are withheld until at least ${cal.min_sample_size} closed, non-synthetic leads exist. Seeded demo leads and sample leads are marked synthetic and excluded.
+                </p>
+              ` : (cal.suggestions && cal.suggestions.length > 0 ? h`
+                <div class="overflow-x-auto">
+                  <table class="w-full text-xs text-left">
+                    <thead class="border-b uppercase tracking-wider text-[11px]" style=${{ borderColor: 'var(--border)', color: 'var(--muted)' }}>
+                      <tr>
+                        <th class="py-2 pr-3">Signal</th>
+                        <th class="py-2 px-3">Current</th>
+                        <th class="py-2 px-3">Suggested</th>
+                        <th class="py-2 px-3">Win rate (with vs without)</th>
+                        <th class="py-2 pl-3">Note</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${cal.suggestions.map(s => h`
+                        <tr key=${s.key} class="border-b last:border-b-0" style=${{ borderColor: 'var(--border)' }}>
+                          <td class="py-2.5 pr-3 font-medium" style=${{ color: 'var(--text)' }}>${s.label}</td>
+                          <td class="py-2.5 px-3 tabular-nums" style=${{ color: 'var(--muted)' }}>+${s.current_points}</td>
+                          <td class="py-2.5 px-3 tabular-nums font-semibold" style=${{ color: 'var(--text)' }}>+${s.suggested_points}</td>
+                          <td class="py-2.5 px-3 tabular-nums" style=${{ color: 'var(--muted)' }}>
+                            ${Math.round(s.win_rate_with * 100)}% (n=${s.sample_with}) vs ${Math.round(s.win_rate_without * 100)}% (n=${s.sample_without})
+                          </td>
+                          <td class="py-2.5 pl-3" style=${{ color: 'var(--muted)' }}>${s.rationale}</td>
+                        </tr>
+                      `)}
+                    </tbody>
+                  </table>
+                </div>
+              ` : h`
+                <p class="text-xs" style=${{ color: 'var(--muted)' }}>
+                  No weight adjustment suggestions crossed the 10-point win-rate lift threshold for the current sample.
+                </p>
+              `)}
+            </div>
+
+            ${o.recent_closed && o.recent_closed.length > 0 && h`
+              <div class="surface-card rounded-2xl p-5 space-y-3">
+                <h2 class="text-sm font-semibold" style=${{ color: 'var(--text)' }}>Recent closed outcomes</h2>
+                <div class="space-y-2">
+                  ${o.recent_closed.map(item => h`
+                    <div key=${item.id} class="rounded-xl p-3 flex flex-wrap items-start justify-between gap-2 text-xs" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
+                      <div class="space-y-0.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span class="font-semibold" style=${{ color: 'var(--text)' }}>${item.full_name}</span>
+                          <span class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}>
+                            ${item.outcome}
+                          </span>
+                          <span style=${{ color: 'var(--muted)' }}>${item.tier} · ${item.lead_source}</span>
+                          ${item.is_synthetic && h`
+                            <span class="rounded-full px-2 py-0.5 text-[10px] font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--muted)', border: '1px solid var(--border)' }}>
+                              synthetic
+                            </span>
+                          `}
+                        </div>
+                        <div style=${{ color: 'var(--muted)' }}>Reason: ${item.outcome_reason}</div>
+                      </div>
+                      ${item.closed_at && h`<span class="tabular-nums" style=${{ color: 'var(--muted)' }}>${new Date(item.closed_at).toLocaleDateString()}</span>`}
+                    </div>
+                  `)}
+                </div>
               </div>
             `}
           </div>
@@ -1555,6 +1822,7 @@
               tab === 'due' ? renderFollowUpsDue() :
               tab === 'all' ? renderAllLeads() :
               tab === 'analytics' ? renderAnalytics() :
+              tab === 'outcomes' ? renderOutcomes() :
               renderTryItLive()
             )}
           </main>
@@ -1635,6 +1903,60 @@
             </div>
           `}
 
+          ${closingLead && h`
+            <div class="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm" style=${{ backgroundColor: 'var(--backdrop)' }} onClick=${e => { if (e.target === e.currentTarget) setClosingLead(null); }}>
+              <form role="dialog" aria-modal="true" aria-label="Record closed outcome" onSubmit=${submitCloseOutcome} class="w-full max-w-md rounded-2xl p-6 space-y-4 shadow-2xl border" style=${{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
+                <div class="space-y-1">
+                  <h2 class="text-lg font-bold tracking-tight" style=${{ color: 'var(--text)' }}>Close lead</h2>
+                  <p class="text-xs" style=${{ color: 'var(--muted)' }}>
+                    Record whether <strong style=${{ color: 'var(--text)' }}>${closingLead.lead.full_name}</strong> was Won or Lost and why. Reminders will stop automatically.
+                  </p>
+                </div>
+
+                <div class="flex gap-2">
+                  <button
+                    type="button"
+                    class=${(closingLead.outcome === 'won' ? 'btn-primary' : 'btn-secondary') + ' flex-1 rounded-xl px-4 py-2 text-sm font-semibold'}
+                    onClick=${() => setClosingLead({ ...closingLead, outcome: 'won', error: '' })}
+                  >
+                    Won
+                  </button>
+                  <button
+                    type="button"
+                    class=${(closingLead.outcome === 'lost' ? 'btn-primary' : 'btn-secondary') + ' flex-1 rounded-xl px-4 py-2 text-sm font-semibold'}
+                    onClick=${() => setClosingLead({ ...closingLead, outcome: 'lost', error: '' })}
+                  >
+                    Lost
+                  </button>
+                </div>
+
+                <label class="block text-xs font-semibold uppercase tracking-wider" style=${{ color: 'var(--muted)' }}>
+                  Reason (required)
+                  <input
+                    class="input-field mt-1.5 rounded-xl p-2.5 w-full text-sm font-normal"
+                    maxLength="300"
+                    placeholder=${closingLead.outcome === 'won' ? 'e.g., Signed annual plan after demo' : 'e.g., Chose competitor or paused budget'}
+                    value=${closingLead.reason}
+                    onInput=${e => setClosingLead({ ...closingLead, reason: e.target.value, error: '' })}
+                  />
+                </label>
+
+                ${closingLead.error && h`
+                  <p class="text-xs font-medium" style=${{ color: 'var(--overdue-text)' }}>${closingLead.error}</p>
+                `}
+
+                <div class="flex flex-wrap justify-end gap-2 pt-2">
+                  <button type="button" class="btn-secondary rounded-xl px-4 py-2 text-sm font-medium" disabled=${busy} onClick=${() => setClosingLead(null)}>
+                    Cancel
+                  </button>
+                  <button type="submit" class="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" disabled=${busy}>
+                    ${busy ? 'Saving...' : 'Save outcome'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          `}
+
           ${sel && h`
             <div class="fixed inset-0 z-40 flex justify-end backdrop-blur-sm" style=${{ backgroundColor: 'var(--backdrop)' }} onClick=${e => { if (e.target === e.currentTarget) setSel(null); }}>
               <aside role="dialog" aria-modal="true" aria-label="Lead draft review" class="w-full sm:max-w-lg h-full flex flex-col overflow-hidden shadow-2xl border-l" style=${{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
@@ -1671,7 +1993,34 @@
                         </select>
                       </label>
                       ${renderWaitCell(sel)}
+                      ${sel.is_synthetic && h`
+                        <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium" style=${{ backgroundColor: 'var(--chip-bg)', color: 'var(--muted)', border: '1px solid var(--border)' }}>
+                          Synthetic demo
+                        </span>
+                      `}
                     </div>
+
+                    ${sel.stage === 'Closed' && sel.outcome && h`
+                      <div class="mt-3 rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
+                        <span style=${{ color: 'var(--text)' }}>
+                          <strong>Outcome: ${sel.outcome === 'won' ? 'Won' : 'Lost'}</strong>
+                          ${sel.outcome_reason ? ` — ${sel.outcome_reason}` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          class="btn-secondary rounded-lg px-2.5 py-1 text-xs font-medium"
+                          disabled=${busy}
+                          onClick=${() => setClosingLead({
+                            lead: sel,
+                            outcome: sel.outcome === 'lost' ? 'lost' : 'won',
+                            reason: sel.outcome_reason || '',
+                            error: ''
+                          })}
+                        >
+                          Edit outcome
+                        </button>
+                      </div>
+                    `}
 
                     ${sel.status === 'sent' && h`
                       <div class="mt-3 rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2" style=${{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>

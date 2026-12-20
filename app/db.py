@@ -1,6 +1,6 @@
 import os
 from datetime import datetime, timezone
-from sqlalchemy import create_engine, inspect, text, Column, ForeignKey, Integer, String, Text, JSON, DateTime
+from sqlalchemy import create_engine, inspect, text, Boolean, Column, ForeignKey, Integer, String, Text, JSON, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker
 from .scoring import next_action, score_breakdown, score_gap
 from .followup import check_draft_safety
@@ -75,13 +75,18 @@ class Lead(Base):
     second_email_subject, second_email_body = Column(Text), Column(Text)
     second_draft_source = Column(String)
     second_sent_at = Column(DateTime(timezone=True))
+    outcome = Column(String(16))
+    outcome_reason = Column(Text)
+    closed_at = Column(DateTime(timezone=True))
+    is_synthetic = Column(Boolean, default=False, nullable=False)
     activities = Column(JSON)
 
     def dict(self):
         d = {c.name: getattr(self, c.name) for c in self.__table__.columns}
-        for col in ("created_at", "first_sent_at", "followup_due_at", "second_sent_at"):
+        for col in ("created_at", "first_sent_at", "followup_due_at", "second_sent_at", "closed_at"):
             d[col] = _iso(getattr(self, col))
         d["stage"] = self.stage or "New"
+        d["is_synthetic"] = bool(self.is_synthetic)
         due_dt = self.followup_due_at
         if due_dt is not None and due_dt.tzinfo is None:
             due_dt = due_dt.replace(tzinfo=timezone.utc)
@@ -164,6 +169,10 @@ def init_db(target_engine=None) -> None:
         "second_email_body": "TEXT",
         "second_draft_source": "VARCHAR",
         "second_sent_at": dt_type,
+        "outcome": "VARCHAR(16)",
+        "outcome_reason": "TEXT",
+        "closed_at": dt_type,
+        "is_synthetic": "BOOLEAN DEFAULT FALSE" if is_pg else "BOOLEAN DEFAULT 0",
         "activities": "JSON",
     }
     with eng.begin() as conn:
@@ -175,3 +184,10 @@ def init_db(target_engine=None) -> None:
                 else:
                     conn.execute(text(f"ALTER TABLE leads ADD COLUMN {col} {col_type}"))
         conn.execute(text("UPDATE leads SET stage = 'New' WHERE stage IS NULL"))
+        conn.execute(
+            text(
+                "UPDATE leads SET is_synthetic = FALSE WHERE is_synthetic IS NULL"
+                if is_pg
+                else "UPDATE leads SET is_synthetic = 0 WHERE is_synthetic IS NULL"
+            )
+        )

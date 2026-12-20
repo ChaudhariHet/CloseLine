@@ -8,7 +8,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, text
 from .db import Base, engine, init_db, Session, Lead, User, Job, _iso
 from . import jobs
-from .scoring import score_lead, next_action
+from .scoring import (
+    SCORING_SIGNALS,
+    build_calibration_report,
+    matched_signals,
+    next_action,
+    score_lead,
+)
 from .followup import generate, generate_second
 from .security import (
     COOKIE_NAME,
@@ -51,6 +57,8 @@ class Draft(BaseModel):
 
 class StageUpdate(BaseModel):
     stage: Literal["New", "Contacted", "Qualified", "Closed"]
+    outcome: Literal["won", "lost"] | None = None
+    outcome_reason: str | None = Field(default=None, max_length=300)
 
 
 class SignupIn(BaseModel):
@@ -295,7 +303,14 @@ def handle_process_reminder(s, job):
         s.commit()
 
 
-def save(item, owner_id: int, enqueue_draft: bool = False, created_at=None, draft_now: bool = False):
+def save(
+    item,
+    owner_id: int,
+    enqueue_draft: bool = False,
+    created_at=None,
+    draft_now: bool = False,
+    is_synthetic: bool = False,
+):
     data = item.model_dump()
     data["email"] = data["email"].strip().lower()
     data["full_name"] = data["full_name"].strip()
@@ -317,6 +332,8 @@ def save(item, owner_id: int, enqueue_draft: bool = False, created_at=None, draf
             existing.score = score
             existing.tier = tier
             existing.score_reasons = reasons
+            if not is_synthetic:
+                existing.is_synthetic = False
             lead = existing
             add_activity(lead, "Captured", f"Repeat inquiry merged ({data.get('lead_source') or 'web'})")
             add_activity(lead, "Scored", f"{score}/100 ({tier}) · {next_action(tier)}")
@@ -329,6 +346,7 @@ def save(item, owner_id: int, enqueue_draft: bool = False, created_at=None, draf
                 tier=tier,
                 score_reasons=reasons,
                 created_at=ts,
+                is_synthetic=is_synthetic,
                 activities=[
                     {"event": "Captured", "detail": f"Lead captured via {data.get('lead_source') or 'web'}", "at": _iso(ts)},
                     {"event": "Scored", "detail": f"{score}/100 ({tier}) · {next_action(tier)}", "at": _iso(ts)},
@@ -378,7 +396,7 @@ def seed_demo_leads(owner_id: int):
     for i in range(1, 26):
         lead_item = sample(suffix=f"{owner_id}-{i}")
         created_at = now - timedelta(seconds=random.randint(60, 48 * 3600 - 60))
-        save(lead_item, owner_id=owner_id, created_at=created_at)
+        save(lead_item, owner_id=owner_id, created_at=created_at, is_synthetic=True)
     random.seed()
 
 
@@ -532,6 +550,128 @@ def analytics(user: User = Depends(require_user)):
     }
 
 
+@app.get("/api/analytics/outcomes")
+def analytics_outcomes(user: User = Depends(require_user)):
+    with Session() as s:
+        rows = s.query(Lead).filter(Lead.owner_id == user.id).all()
+
+    def _bucket_stats(items):
+        total = len(items)
+        closed = [l for l in items if (l.stage or "New") == "Closed" and l.outcome in ("won", "lost")]
+        won = sum(1 for l in closed if l.outcome == "won")
+        lost = len(closed) - won
+        return {
+            "total_leads": total,
+            "closed": len(closed),
+            "won": won,
+            "lost": lost,
+            "win_rate": round(won / len(closed), 4) if closed else None,
+        }
+
+    closed_rows = [l for l in rows if (l.stage or "New") == "Closed" and l.outcome in ("won", "lost")]
+    won_count = sum(1 for l in closed_rows if l.outcome == "won")
+    lost_count = len(closed_rows) - won_count
+    synthetic_closed_count = sum(1 for l in closed_rows if l.is_synthetic)
+    non_synthetic_closed_count = len(closed_rows) - synthetic_closed_count
+
+    by_tier = {t: _bucket_stats([l for l in rows if l.tier == t]) for t in ("Hot", "Warm", "Cold")}
+
+    source_groups: dict[str, list[Lead]] = {}
+    for l in rows:
+        src = (l.lead_source or "web").strip() or "web"
+        source_groups.setdefault(src, []).append(l)
+    by_source = {}
+    for src, grp in sorted(
+        source_groups.items(),
+        key=lambda kv: (
+            -sum(1 for l in kv[1] if (l.stage or "New") == "Closed" and l.outcome in ("won", "lost")),
+            -len(kv[1]),
+            kv[0],
+        ),
+    ):
+        by_source[src] = _bucket_stats(grp)
+
+    row_signals = [
+        (
+            l,
+            set(
+                matched_signals(
+                    {
+                        "company_size": l.company_size,
+                        "industry": l.industry,
+                        "job_title": l.job_title,
+                        "pricing_page_views": l.pricing_page_views,
+                        "website_visits": l.website_visits,
+                        "last_active_days": l.last_active_days,
+                    }
+                )
+            ),
+        )
+        for l in rows
+    ]
+    by_reason = []
+    for sig in SCORING_SIGNALS:
+        matched = [l for l, ks in row_signals if sig["key"] in ks]
+        stats = _bucket_stats(matched)
+        by_reason.append({
+            "key": sig["key"],
+            "label": sig["label"],
+            "category": sig["category"],
+            "current_points": sig["current_points"],
+            **stats,
+        })
+
+    def _sort_closed_key(l):
+        dt = jobs._aware(l.closed_at) or datetime.min.replace(tzinfo=timezone.utc)
+        return (dt, l.id)
+
+    recent_closed = [
+        {
+            "id": l.id,
+            "full_name": l.full_name,
+            "company_name": l.company_name,
+            "tier": l.tier,
+            "lead_source": (l.lead_source or "web").strip() or "web",
+            "outcome": l.outcome,
+            "outcome_reason": l.outcome_reason,
+            "is_synthetic": bool(l.is_synthetic),
+            "closed_at": _iso(l.closed_at),
+        }
+        for l in sorted(closed_rows, key=_sort_closed_key, reverse=True)[:10]
+    ]
+
+    calibration = build_calibration_report(
+        [
+            {
+                "company_size": l.company_size,
+                "industry": l.industry,
+                "job_title": l.job_title,
+                "pricing_page_views": l.pricing_page_views,
+                "website_visits": l.website_visits,
+                "last_active_days": l.last_active_days,
+                "outcome": l.outcome,
+                "is_synthetic": bool(l.is_synthetic),
+            }
+            for l in closed_rows
+        ]
+    )
+
+    return {
+        "total_leads": len(rows),
+        "closed_count": len(closed_rows),
+        "won_count": won_count,
+        "lost_count": lost_count,
+        "win_rate": round(won_count / len(closed_rows), 4) if closed_rows else None,
+        "synthetic_closed_count": synthetic_closed_count,
+        "non_synthetic_closed_count": non_synthetic_closed_count,
+        "by_tier": by_tier,
+        "by_source": by_source,
+        "by_reason": by_reason,
+        "recent_closed": recent_closed,
+        "calibration": calibration,
+    }
+
+
 @app.post("/api/leads/ingest")
 def ingest(
     item: LeadIn,
@@ -561,7 +701,7 @@ def try_live(
 @app.post("/api/leads/sample")
 def add_sample(request: Request, user: User = Depends(require_user)):
     rate_limiter.check("ingest", f"{user.id}:{client_ip(request)}", env_int("RATE_LIMIT_INGEST", 60))
-    return save(sample(), owner_id=user.id, enqueue_draft=True)
+    return save(sample(), owner_id=user.id, enqueue_draft=True, is_synthetic=True)
 
 
 @app.post("/api/leads/upload-csv")
@@ -644,15 +784,40 @@ def update_stage(lead_id: int, body: StageUpdate, user: User = Depends(require_u
     with Session() as s:
         lead = find(s, lead_id, user.id)
         old_stage = lead.stage or "New"
-        lead.stage = body.stage
+        old_outcome = lead.outcome
+        old_reason = lead.outcome_reason
         stopped = ""
-        if body.stage in ("Qualified", "Closed"):
+        if body.stage == "Closed":
+            if body.outcome not in ("won", "lost"):
+                raise HTTPException(400, "Outcome ('won' or 'lost') is required when moving a lead to Closed.")
+            reason = (body.outcome_reason or "").strip()
+            if not reason:
+                raise HTTPException(400, "Outcome reason is required when moving a lead to Closed.")
+            now = datetime.now(timezone.utc)
+            lead.stage = "Closed"
+            lead.outcome = body.outcome
+            lead.outcome_reason = reason
+            lead.closed_at = lead.closed_at or now
             if lead.followup_due_at is not None:
                 stopped = " (reminders stopped)"
             lead.followup_due_at = None
             jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
-        if old_stage != body.stage:
-            add_activity(lead, "Stage changed", f"{old_stage} → {body.stage}{stopped}")
+            if old_stage != "Closed":
+                add_activity(lead, "Stage changed", f"{old_stage} → Closed ({body.outcome}: {reason}){stopped}", at=now)
+            elif (old_outcome, old_reason) != (body.outcome, reason):
+                add_activity(lead, "Outcome updated", f"{body.outcome}: {reason}", at=now)
+        else:
+            lead.stage = body.stage
+            lead.outcome = None
+            lead.outcome_reason = None
+            lead.closed_at = None
+            if body.stage == "Qualified":
+                if lead.followup_due_at is not None:
+                    stopped = " (reminders stopped)"
+                lead.followup_due_at = None
+                jobs.cancel_pending(s, user.id, lead.id, "process_reminder")
+            if old_stage != body.stage:
+                add_activity(lead, "Stage changed", f"{old_stage} → {body.stage}{stopped}")
         s.commit()
         return lead.dict()
 
