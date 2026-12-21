@@ -12,11 +12,16 @@ import {
   topReason,
 } from './utils.js';
 import {
+  BrandMark,
   DraftSafetyBox,
+  EmptyStatePanel,
+  NavIcon,
   ScoreBreakdown,
   ThemeIcon,
   TierBadge,
 } from './components.jsx';
+import CloseLineRays from './components/CloseLineRays.jsx';
+import GlassPanel from './components/GlassPanel.jsx';
 
 export default function App() {
   const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || 'dark');
@@ -494,12 +499,12 @@ export default function App() {
   const sentCount = leads.filter((l) => l.status === 'sent').length;
 
   const navItems = [
-    { id: 'queue', label: 'Queue', badge: unsentLeads.length },
-    { id: 'due', label: 'Follow-ups due', badge: dueLeads.length },
-    { id: 'all', label: 'All leads', badge: leads.length },
-    { id: 'analytics', label: 'Analytics' },
-    { id: 'outcomes', label: 'Outcomes', badge: outcomes && outcomes.closed_count ? outcomes.closed_count : undefined },
-    { id: 'live', label: 'Try it live' },
+    { id: 'queue', label: 'Queue', shortLabel: 'Queue', badge: unsentLeads.length },
+    { id: 'due', label: 'Follow-ups due', shortLabel: 'Due', badge: dueLeads.length },
+    { id: 'all', label: 'All leads', shortLabel: 'All', badge: leads.length },
+    { id: 'analytics', label: 'Analytics', shortLabel: 'Stats' },
+    { id: 'outcomes', label: 'Outcomes', shortLabel: 'Outcomes', badge: outcomes && outcomes.closed_count ? outcomes.closed_count : undefined },
+    { id: 'live', label: 'Try it live', shortLabel: 'Live' },
   ];
 
   function renderWaitCell(lead) {
@@ -602,48 +607,47 @@ export default function App() {
         {renderToolbar('Search name, company, or role')}
 
         {filteredQueue.length === 0 ? (
-          <div className="surface-card rounded-2xl p-10 text-center space-y-3">
-            <p className="text-base font-semibold" style={{ color: 'var(--text)' }}>
-              {unsentLeads.length === 0
+          <EmptyStatePanel
+            title={
+              unsentLeads.length === 0
                 ? 'All caught up — no unsent leads in the queue.'
-                : 'No queued leads match your search or tier filter.'}
-            </p>
-            <p className="text-sm" style={{ color: 'var(--muted)' }}>
-              {unsentLeads.length === 0
+                : 'No queued leads match your search or tier filter.'
+            }
+            description={
+              unsentLeads.length === 0
                 ? 'Add a sample lead or test a new inquiry in Try it live.'
-                : 'Clear your filters to view the full queue.'}
-            </p>
-            <div className="flex justify-center gap-2.5 pt-2">
-              {unsentLeads.length > 0 ? (
+                : 'Clear your filters to view the full queue.'
+            }
+          >
+            {unsentLeads.length > 0 ? (
+              <button
+                className="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
+                onClick={() => {
+                  setQ('');
+                  setTier('All');
+                  setStageFilter('All');
+                }}
+              >
+                Clear filters
+              </button>
+            ) : (
+              <>
+                <button className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick={() => setTab('live')}>
+                  Try it live
+                </button>
                 <button
                   className="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
-                  onClick={() => {
-                    setQ('');
-                    setTier('All');
-                    setStageFilter('All');
-                  }}
+                  disabled={busy}
+                  onClick={() => post('/api/leads/sample')}
                 >
-                  Clear filters
+                  Add sample lead
                 </button>
-              ) : (
-                <>
-                  <button className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick={() => setTab('live')}>
-                    Try it live
-                  </button>
-                  <button
-                    className="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
-                    disabled={busy}
-                    onClick={() => post('/api/leads/sample')}
-                  >
-                    Add sample lead
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
+              </>
+            )}
+          </EmptyStatePanel>
         ) : (
           <>
-            <div className="hidden md:block surface-card rounded-2xl overflow-hidden">
+            <div className="hidden lg:block surface-card rounded-2xl overflow-hidden">
               <table className="w-full text-sm text-left">
                 <thead
                   className="border-b text-[11px] font-semibold uppercase tracking-wider"
@@ -701,7 +705,7 @@ export default function App() {
               </table>
             </div>
 
-            <div className="md:hidden space-y-3">
+            <div className="lg:hidden space-y-3">
               {filteredQueue.map((l) => (
                 <div
                   key={l.id}
@@ -779,36 +783,31 @@ export default function App() {
         {renderToolbar('Search name, company, or role')}
 
         {filteredAll.length === 0 ? (
-          <div className="surface-card rounded-2xl p-10 text-center space-y-3">
-            <p className="text-base font-semibold" style={{ color: 'var(--text)' }}>
-              No leads match your view.
-            </p>
-            <div className="flex justify-center gap-2 pt-1">
-              {q || tier !== 'All' || stageFilter !== 'All' ? (
-                <button
-                  className="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
-                  onClick={() => {
-                    setQ('');
-                    setTier('All');
-                    setStageFilter('All');
-                  }}
-                >
-                  Clear filters
-                </button>
-              ) : (
-                <button
-                  className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold"
-                  disabled={busy}
-                  onClick={() => post('/api/leads/sample')}
-                >
-                  Add sample lead
-                </button>
-              )}
-            </div>
-          </div>
+          <EmptyStatePanel title="No leads match your view.">
+            {q || tier !== 'All' || stageFilter !== 'All' ? (
+              <button
+                className="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
+                onClick={() => {
+                  setQ('');
+                  setTier('All');
+                  setStageFilter('All');
+                }}
+              >
+                Clear filters
+              </button>
+            ) : (
+              <button
+                className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold"
+                disabled={busy}
+                onClick={() => post('/api/leads/sample')}
+              >
+                Add sample lead
+              </button>
+            )}
+          </EmptyStatePanel>
         ) : (
           <>
-            <div className="hidden md:block surface-card rounded-2xl overflow-hidden">
+            <div className="hidden lg:block surface-card rounded-2xl overflow-hidden">
               <table className="w-full text-sm text-left">
                 <thead
                   className="border-b text-[11px] font-semibold uppercase tracking-wider"
@@ -872,7 +871,7 @@ export default function App() {
               </table>
             </div>
 
-            <div className="md:hidden space-y-3">
+            <div className="lg:hidden space-y-3">
               {filteredAll.map((l) => (
                 <div
                   key={l.id}
@@ -938,23 +937,20 @@ export default function App() {
         </div>
 
         {dueLeads.length === 0 ? (
-          <div className="surface-card rounded-2xl p-8 text-center space-y-3">
-            <p className="text-base font-semibold" style={{ color: 'var(--text)' }}>
-              No follow-ups due right now.
-            </p>
-            <p className="text-sm" style={{ color: 'var(--muted)' }}>
-              {scheduledReminders.length > 0
+          <EmptyStatePanel
+            title="No follow-ups due right now."
+            description={
+              scheduledReminders.length > 0
                 ? 'You have scheduled 3-day reminders below — use "Demo: make due now" to preview a due follow-up immediately.'
-                : 'Approve and send a first follow-up (simulated) from the Queue to schedule a 3-day reminder.'}
-            </p>
+                : 'Approve and send a first follow-up (simulated) from the Queue to schedule a 3-day reminder.'
+            }
+          >
             {scheduledReminders.length === 0 && (
-              <div className="pt-1">
-                <button className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick={() => setTab('queue')}>
-                  Go to Queue
-                </button>
-              </div>
+              <button className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick={() => setTab('queue')}>
+                Go to Queue
+              </button>
             )}
-          </div>
+          </EmptyStatePanel>
         ) : (
           <div className="space-y-4">
             {dueLeads.map((l) => {
@@ -1185,26 +1181,21 @@ export default function App() {
         </div>
 
         {total === 0 ? (
-          <div className="surface-card rounded-2xl p-10 text-center space-y-3">
-            <p className="text-base font-semibold" style={{ color: 'var(--text)' }}>
-              No lead data yet.
-            </p>
-            <p className="text-sm" style={{ color: 'var(--muted)' }}>
-              Add a sample lead, upload a CSV, or submit an inquiry in Try it live to see real analytics.
-            </p>
-            <div className="flex justify-center gap-2 pt-1">
-              <button className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick={() => setTab('live')}>
-                Try it live
-              </button>
-              <button
-                className="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
-                disabled={busy}
-                onClick={() => post('/api/leads/sample')}
-              >
-                Add sample lead
-              </button>
-            </div>
-          </div>
+          <EmptyStatePanel
+            title="No lead data yet."
+            description="Add a sample lead, upload a CSV, or submit an inquiry in Try it live to see real analytics."
+          >
+            <button className="btn-primary rounded-xl px-4 py-2 text-sm font-semibold" onClick={() => setTab('live')}>
+              Try it live
+            </button>
+            <button
+              className="btn-secondary rounded-xl px-4 py-2 text-sm font-medium"
+              disabled={busy}
+              onClick={() => post('/api/leads/sample')}
+            >
+              Add sample lead
+            </button>
+          </EmptyStatePanel>
         ) : (
           <>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -1793,8 +1784,9 @@ export default function App() {
 
   if (!authChecked) {
     return (
-      <div className="min-h-screen flex items-center justify-center p-6">
-        <div className="surface-card rounded-2xl px-6 py-4 text-sm" style={{ color: 'var(--muted)' }}>
+      <div className="min-h-screen relative flex items-center justify-center p-6 overflow-hidden">
+        <CloseLineRays theme={theme} variant="auth" origin="top-right" />
+        <div className="relative z-10 glass-panel rounded-2xl px-6 py-4 text-sm" style={{ color: 'var(--muted)' }}>
           Checking session...
         </div>
       </div>
@@ -1803,19 +1795,26 @@ export default function App() {
 
   if (!user) {
     return (
-      <div className="min-h-screen flex flex-col">
+      <div className="min-h-screen relative flex flex-col overflow-hidden">
+        <CloseLineRays theme={theme} variant="auth" origin="top-right" />
+
         <header className="sticky top-4 z-30 px-4">
           <nav
             aria-label="Authentication navigation"
             className="pill-nav mx-auto max-w-md rounded-full px-3 py-2 flex items-center justify-between gap-2 shadow-sm"
           >
-            <a href="/" className="rounded-full px-3 py-1.5 text-sm font-semibold tracking-tight" style={{ color: 'var(--text)' }}>
-              CloseLine
+            <a
+              href="/"
+              className="rounded-full px-2.5 py-1.5 inline-flex items-center gap-2 font-display text-sm font-semibold tracking-tight"
+              style={{ color: 'var(--text)' }}
+            >
+              <BrandMark />
+              <span>CloseLine</span>
             </a>
             <button
               type="button"
               onClick={toggleTheme}
-              className="rounded-full p-2 inline-flex items-center justify-center transition-colors"
+              className="rounded-full p-2 inline-flex items-center justify-center transition-colors hover:bg-[var(--pill-active)]"
               style={{ color: 'var(--muted)' }}
               aria-label="Toggle color theme"
               aria-pressed={String(theme === 'dark')}
@@ -1826,108 +1825,110 @@ export default function App() {
           </nav>
         </header>
 
-        <main className="flex-1 flex items-center justify-center px-4 py-12">
-          <div className="surface-card w-full max-w-md rounded-3xl p-6 sm:p-8 space-y-6 shadow-xl">
-            <div className="space-y-1">
-              <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--text)' }}>
-                {authMode === 'login' ? 'Sign in to CloseLine' : 'Create your CloseLine account'}
-              </h1>
-              <p className="text-sm" style={{ color: 'var(--muted)' }}>
-                {authMode === 'login'
-                  ? 'Each account has isolated leads, analytics, and webhook API keys.'
-                  : 'Requires an invite code. Your new workspace starts with 25 synthetic seed leads.'}
-              </p>
-            </div>
-
-            <div
-              className="flex rounded-full p-1 text-xs font-medium"
-              style={{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}
-            >
-              <button
-                type="button"
-                className="flex-1 rounded-full py-1.5 transition-colors"
-                style={
-                  authMode === 'login'
-                    ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' }
-                    : { color: 'var(--muted)' }
-                }
-                onClick={() => {
-                  setAuthMode('login');
-                  setAuthError('');
-                }}
-              >
-                Log in
-              </button>
-              <button
-                type="button"
-                className="flex-1 rounded-full py-1.5 transition-colors"
-                style={
-                  authMode === 'signup'
-                    ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' }
-                    : { color: 'var(--muted)' }
-                }
-                onClick={() => {
-                  setAuthMode('signup');
-                  setAuthError('');
-                }}
-              >
-                Sign up
-              </button>
-            </div>
-
-            {authError && (
-              <div
-                role="alert"
-                className="rounded-xl px-3.5 py-2.5 text-xs font-medium"
-                style={{ backgroundColor: 'var(--bg)', border: '1px solid var(--text)', color: 'var(--text)' }}
-              >
-                {authError}
+        <main className="relative z-10 flex-1 flex items-center justify-center px-4 py-12">
+          <div className="w-full max-w-md">
+            <GlassPanel theme={theme} borderRadius={26} innerClassName="p-6 sm:p-8 space-y-6">
+              <div className="space-y-1.5">
+                <h1 className="font-display text-2xl font-bold tracking-tight" style={{ color: 'var(--text)' }}>
+                  {authMode === 'login' ? 'Sign in to CloseLine' : 'Create your CloseLine account'}
+                </h1>
+                <p className="text-sm leading-relaxed" style={{ color: 'var(--muted)' }}>
+                  {authMode === 'login'
+                    ? 'Each account has isolated leads, analytics, and webhook API keys.'
+                    : 'Requires an invite code. Your new workspace starts with 25 synthetic seed leads.'}
+                </p>
               </div>
-            )}
 
-            <form onSubmit={submitAuth} className="space-y-4 text-sm">
-              <label className="block font-medium" style={{ color: 'var(--text)' }}>
-                Email
-                <input
-                  required
-                  type="email"
-                  autoComplete="email"
-                  className="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
-                  value={authForm.email}
-                  onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
-                  placeholder="you@example.com"
-                />
-              </label>
-              <label className="block font-medium" style={{ color: 'var(--text)' }}>
-                Password
-                <input
-                  required
-                  type="password"
-                  minLength={authMode === 'signup' ? 8 : 1}
-                  autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
-                  className="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
-                  value={authForm.password}
-                  onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
-                  placeholder={authMode === 'signup' ? 'At least 8 characters' : 'Your password'}
-                />
-              </label>
-              {authMode === 'signup' && (
+              <div
+                className="flex rounded-full p-1 text-xs font-medium"
+                style={{ backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}
+              >
+                <button
+                  type="button"
+                  className="flex-1 rounded-full py-1.5 transition-colors"
+                  style={
+                    authMode === 'login'
+                      ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' }
+                      : { color: 'var(--muted)' }
+                  }
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError('');
+                  }}
+                >
+                  Log in
+                </button>
+                <button
+                  type="button"
+                  className="flex-1 rounded-full py-1.5 transition-colors"
+                  style={
+                    authMode === 'signup'
+                      ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' }
+                      : { color: 'var(--muted)' }
+                  }
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setAuthError('');
+                  }}
+                >
+                  Sign up
+                </button>
+              </div>
+
+              {authError && (
+                <div
+                  role="alert"
+                  className="rounded-xl px-3.5 py-2.5 text-xs font-medium"
+                  style={{ backgroundColor: 'var(--bg)', border: '1px solid var(--text)', color: 'var(--text)' }}
+                >
+                  {authError}
+                </div>
+              )}
+
+              <form onSubmit={submitAuth} className="space-y-4 text-sm">
                 <label className="block font-medium" style={{ color: 'var(--text)' }}>
-                  Invite code
+                  Email
                   <input
                     required
-                    type="text"
+                    type="email"
+                    autoComplete="email"
                     className="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
-                    value={authForm.invite_code}
-                    onChange={(e) => setAuthForm({ ...authForm, invite_code: e.target.value })}
-                    placeholder="Enter SIGNUP_CODE"
+                    value={authForm.email}
+                    onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
+                    placeholder="you@example.com"
                   />
                 </label>
-              )}
-              <button type="submit" className="btn-primary rounded-xl px-4 py-2.5 w-full text-sm font-semibold" disabled={busy}>
-                {busy ? 'Please wait...' : authMode === 'login' ? 'Log in' : 'Create account'}
-              </button>
-            </form>
+                <label className="block font-medium" style={{ color: 'var(--text)' }}>
+                  Password
+                  <input
+                    required
+                    type="password"
+                    minLength={authMode === 'signup' ? 8 : 1}
+                    autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                    className="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
+                    value={authForm.password}
+                    onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+                    placeholder={authMode === 'signup' ? 'At least 8 characters' : 'Your password'}
+                  />
+                </label>
+                {authMode === 'signup' && (
+                  <label className="block font-medium" style={{ color: 'var(--text)' }}>
+                    Invite code
+                    <input
+                      required
+                      type="text"
+                      className="input-field mt-1.5 rounded-xl p-2.5 w-full font-normal"
+                      value={authForm.invite_code}
+                      onChange={(e) => setAuthForm({ ...authForm, invite_code: e.target.value })}
+                      placeholder="Enter SIGNUP_CODE"
+                    />
+                  </label>
+                )}
+                <button type="submit" className="btn-primary rounded-xl px-4 py-2.5 w-full text-sm font-semibold" disabled={busy}>
+                  {busy ? 'Please wait...' : authMode === 'login' ? 'Log in' : 'Create account'}
+                </button>
+              </form>
+            </GlassPanel>
           </div>
         </main>
       </div>
@@ -1935,47 +1936,66 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col">
-      <header className="sticky top-4 z-30 px-4">
+    <div className="min-h-screen relative flex flex-col">
+      <div className="fixed inset-x-0 top-0 h-[320px] pointer-events-none z-0 overflow-hidden" aria-hidden="true">
+        <CloseLineRays theme={theme} variant="subtle" origin="top-right" />
+      </div>
+
+      <header className="sticky top-4 z-30 px-3 sm:px-4">
         <nav
           aria-label="Dashboard navigation"
-          className="pill-nav mx-auto max-w-5xl rounded-3xl sm:rounded-full px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm"
+          className="pill-nav mx-auto max-w-6xl rounded-full px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2 shadow-sm"
         >
-          <div className="flex flex-wrap items-center gap-1">
-            <a href="/" className="rounded-full px-3 py-1.5 text-sm font-semibold tracking-tight" style={{ color: 'var(--text)' }}>
-              CloseLine
+          <div className="flex items-center gap-1 min-w-0">
+            <a
+              href="/"
+              className="rounded-full px-2 sm:px-2.5 py-1.5 inline-flex items-center gap-2 font-display text-sm font-semibold tracking-tight whitespace-nowrap shrink-0"
+              style={{ color: 'var(--text)' }}
+            >
+              <BrandMark />
+              <span>CloseLine</span>
             </a>
-            {navItems.map((item) => {
-              const active = tab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTab(item.id)}
-                  className="rounded-full px-3 py-1.5 text-sm font-medium inline-flex items-center gap-1.5 transition-colors"
-                  style={
-                    active
-                      ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' }
-                      : { color: 'var(--muted)' }
-                  }
-                >
-                  <span>{item.label}</span>
-                  {item.badge !== undefined && (
-                    <span
-                      className="rounded-full px-1.5 py-0.5 text-[11px] tabular-nums"
-                      style={{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}
-                    >
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+            <div className="hidden lg:flex items-center gap-0.5 xl:gap-1 pl-1">
+              {navItems.map((item) => {
+                const active = tab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => setTab(item.id)}
+                    className="rounded-full px-2.5 lg:px-3 py-1.5 text-xs lg:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap hover:bg-[var(--pill-active)]"
+                    style={
+                      active
+                        ? { backgroundColor: 'var(--pill-active)', color: 'var(--text)' }
+                        : { color: 'var(--muted)' }
+                    }
+                  >
+                    {active && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: 'var(--accent-warm)' }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{item.label}</span>
+                    {item.badge !== undefined && (
+                      <span
+                        className="rounded-full px-1.5 py-0.5 text-[11px] tabular-nums"
+                        style={{ backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <span
-              className="rounded-full px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+              className="rounded-full px-2 sm:px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
               style={
                 emailConfig.ready
                   ? { backgroundColor: 'var(--chip-bg)', color: 'var(--text)', border: '1px solid var(--border)' }
@@ -1987,12 +2007,13 @@ export default function App() {
                   : `Missing: ${(emailConfig.missing || []).join(', ')}`
               }
             >
-              Email: {emailConfig.mode_label}
+              <span className="hidden sm:inline">Email: </span>
+              {emailConfig.mode_label}
             </span>
             <button
               type="button"
               onClick={() => setShowAccount(true)}
-              className="btn-secondary rounded-full px-3 py-1 text-xs font-medium"
+              className="btn-secondary rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium whitespace-nowrap"
             >
               API key
             </button>
@@ -2000,7 +2021,7 @@ export default function App() {
               type="button"
               onClick={handleLogout}
               disabled={busy}
-              className="rounded-full px-2.5 py-1 text-xs font-medium transition-colors"
+              className="rounded-full px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap hover:bg-[var(--pill-active)]"
               style={{ color: 'var(--muted)' }}
             >
               Log out
@@ -2008,7 +2029,7 @@ export default function App() {
             <button
               type="button"
               onClick={toggleTheme}
-              className="rounded-full p-2 inline-flex items-center justify-center transition-colors"
+              className="rounded-full p-1.5 sm:p-2 inline-flex items-center justify-center transition-colors hover:bg-[var(--pill-active)]"
               style={{ color: 'var(--muted)' }}
               aria-label="Toggle color theme"
               aria-pressed={String(theme === 'dark')}
@@ -2020,7 +2041,7 @@ export default function App() {
         </nav>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-10 sm:py-12 space-y-6">
+      <main className="relative z-10 flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-6">
         {!emailConfig.ready && (
           <div role="alert" className="surface-card rounded-2xl px-4 py-3 text-xs space-y-1" style={{ borderColor: 'var(--overdue-text)' }}>
             <div className="font-semibold" style={{ color: 'var(--overdue-text)' }}>
@@ -2087,7 +2108,7 @@ export default function App() {
       </main>
 
       <footer
-        className="max-w-6xl w-full mx-auto px-4 sm:px-6 pb-8 text-xs flex flex-wrap items-center justify-between gap-3"
+        className="relative z-10 max-w-6xl w-full mx-auto px-4 sm:px-6 pb-24 lg:pb-8 text-xs flex flex-wrap items-center justify-between gap-3"
         style={{ color: 'var(--muted)' }}
       >
         <span>Email mode: {emailConfig.mode_label} · Seeded demo leads are synthetic · Sends require human approval</span>
@@ -2100,6 +2121,46 @@ export default function App() {
           Reset demo data
         </button>
       </footer>
+
+      <nav
+        aria-label="Mobile dashboard navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 glass-panel border-t px-1 py-1.5"
+        style={{ borderColor: 'var(--border)' }}
+      >
+        <div className="grid grid-cols-6 gap-0.5 max-w-2xl mx-auto">
+          {navItems.map((item) => {
+            const active = tab === item.id;
+            const showBadge = (item.id === 'queue' || item.id === 'due') && item.badge > 0;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-label={item.label}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => setTab(item.id)}
+                className="relative rounded-xl py-1.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors"
+                style={{
+                  color: active ? 'var(--accent-warm)' : 'var(--muted)',
+                  backgroundColor: active ? 'var(--pill-active)' : 'transparent',
+                }}
+              >
+                <span className="relative inline-flex">
+                  <NavIcon id={item.id} />
+                  {showBadge && (
+                    <span
+                      className="absolute -top-1.5 -right-2.5 min-w-[14px] h-[14px] px-1 rounded-full text-[9px] font-semibold tabular-nums inline-flex items-center justify-center"
+                      style={{ backgroundColor: 'var(--accent-warm)', color: '#09090B' }}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </span>
+                <span className="truncate max-w-full leading-tight">{item.shortLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {showAccount && (
         <div

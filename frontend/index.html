@@ -17,22 +17,6 @@
   </script>
 </head>
 <body class="min-h-screen relative">
-  <div class="wave-backdrop" aria-hidden="true">
-    <svg viewBox="0 0 1440 440" preserveAspectRatio="none" class="w-full h-full">
-      <defs>
-        <filter id="silverBlur" x="-20%" y="-20%" width="140%" height="140%">
-          <feGaussianBlur stdDeviation="52" />
-        </filter>
-      </defs>
-      <g filter="url(#silverBlur)">
-        <path d="M-120,40 C240,220 560,-70 880,120 C1140,280 1320,60 1560,180 L1560,-100 L-120,-100 Z" fill="var(--wave-a)" />
-        <path d="M-80,180 C260,30 500,300 890,95 C1170,-40 1340,200 1540,95 L1540,360 C1220,250 940,380 560,240 C280,140 90,280 -80,220 Z" fill="var(--wave-b)" />
-        <ellipse cx="400" cy="70" rx="320" ry="110" fill="var(--wave-a)" />
-        <ellipse cx="1080" cy="110" rx="360" ry="130" fill="var(--wave-c)" />
-      </g>
-    </svg>
-  </div>
-
   <div id="root" class="relative z-10"></div>
   <script type="module" src="/src/main.jsx"></script>
 </body>

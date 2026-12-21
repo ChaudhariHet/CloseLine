@@ -3,7 +3,7 @@ import CloseLineRays from './components/CloseLineRays.jsx';
 import Magnet from './components/reactbits/Magnet.jsx';
 import MagicBento from './components/reactbits/MagicBento.jsx';
 import ScrollExpand from './components/reactbits/ScrollExpand.jsx';
-import { ThemeIcon } from './components.jsx';
+import { BrandMark, ThemeIcon } from './components.jsx';
 import { useVisualPrefs } from './hooks/useVisualPrefs.js';
 import queuePreviewImg from './assets/queue-preview.png';
 
@@ -43,22 +43,6 @@ const STEPS = [
     body: 'Hot leads queue a background draft (Gemini with template fallback), flag risky claims, require human approval, and schedule a 3-day second follow-up.',
   },
 ];
-
-function BrandMark() {
-  return (
-    <svg
-      width="18"
-      height="18"
-      viewBox="0 0 32 32"
-      fill="none"
-      aria-hidden="true"
-      className="shrink-0"
-    >
-      <rect width="32" height="32" rx="8" fill="var(--btn-primary-bg)" />
-      <path d="M9 21L15 11h3l-6 10H9zm7 0l6-10h3l-6 10h-3z" fill="var(--accent-warm)" />
-    </svg>
-  );
-}
 
 function StaticHeadline() {
   return (
