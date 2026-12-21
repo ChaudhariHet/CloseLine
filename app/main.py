@@ -623,6 +623,9 @@ FRONTEND_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
 
 @app.get("/")
 def landing():
+    built = FRONTEND_DIST_DIR / "landing.html"
+    if built.is_file():
+        return FileResponse(built)
     return FileResponse(ROOT_DIR / "static" / "landing.html")
 
 

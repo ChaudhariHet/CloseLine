@@ -273,6 +273,18 @@ label:focus-within {
   border-left: 3px solid var(--overdue-accent);
 }
 
+.queue-scroll-expand .scroll-expand__media {
+  object-position: top left;
+}
+
+.queue-scroll-expand .scroll-expand__frame {
+  background-color: #09090b;
+}
+
+.queue-scroll-expand .scroll-expand__hint {
+  bottom: 1.5rem;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
