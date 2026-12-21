@@ -282,6 +282,9 @@ export default function LandingPage() {
 
   return (
     <div className="min-h-screen relative overflow-x-clip" style={{ backgroundColor: 'var(--bg)', color: 'var(--text)' }}>
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
       {/* Sticky Navigation */}
       <header className="sticky top-4 z-40 px-4">
         <nav
@@ -335,7 +338,7 @@ export default function LandingPage() {
       </header>
 
       {/* Hero Stage (Signature Bold Moment: SideRays + FoldText headline) */}
-      <section className="relative -mt-16 pt-28 pb-16 sm:pt-36 sm:pb-24 overflow-hidden">
+      <section id="main-content" tabIndex={-1} className="relative -mt-16 pt-28 pb-16 sm:pt-36 sm:pb-24 overflow-hidden outline-none">
         <CloseLineRays theme={theme} variant="hero" origin="top-right" />
 
         <div className="relative z-10 max-w-6xl mx-auto px-6 grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-10 items-center">

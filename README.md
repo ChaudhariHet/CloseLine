@@ -15,19 +15,19 @@ CloseLine scores each incoming lead on a transparent 0–100 rule-based scale (F
 ## Screenshots
 
 ![CloseLine landing page in dark mode](docs/screenshots/landing-dark.png)
-*Dark-mode landing page with the headline "Know who to contact first, and what to say." and an example lead card (Priya Nair, 94/100 Hot, next action Call today) showing Fit 37/40, Intent 57/60, scoring reasons, and a simulated-approval template follow-up draft.*
+*Dark-mode landing page with directional warm-amber and ice-blue `SideRays` lighting, the headline "Know who to contact first, and what to say.", and a clearly labelled synthetic example lead card (Priya Nair, 94/100 Hot, Call today) showing Fit 37/40, Intent 57/60, scoring reasons, and a template follow-up draft requiring human approval.*
 
 ![CloseLine landing page in light mode](docs/screenshots/landing-light.png)
-*The same landing page in light mode, reached with the theme toggle in the top navigation bar, alongside the Open dashboard and See how it works buttons.*
+*The same landing page in light mode, tuned to warm off-white surfaces with softened `SideRays` lighting, switched via the theme toggle in the top navigation bar.*
 
 ![CloseLine lead detail panel in dark mode](docs/screenshots/lead-panel.png)
-*Lead panel for Rohan Khan (72 Warm, next action Send industry example, stage New, waiting 1d 11h) with Fit 22/40 and Intent 50/60 breakdowns, a "What would raise this score" box (+3 points to reach Hot), and an editable template-sourced follow-up draft.*
+*Lead panel for Meera Shah (100 · Hot, next action Call today, stage New, consent Unknown, waiting 1d 17h, synthetic demo) with Firmographic fit 40/40 (amber bar) and Behavioural intent 60/60 (ice-blue bar), an editable template-sourced follow-up draft ("Meera, faster lead follow-up at Northwind Systems"), simulated-mode notice, and Reply-To indicator.*
 
 ![CloseLine Contact now queue in dark mode](docs/screenshots/queue.png)
-*Contact now queue showing 24 unsent leads ordered Hot-first then longest waiting, with 14 leads waiting over 24 hours highlighted in red, top scoring reasons, next actions, and Review draft controls.*
+*Contact now queue showing 25 unsent leads ordered Hot-first then longest waiting, with 15 waiting over 24h highlighted in red, warm-accented Warm badges, top scoring reasons, next actions, and Review draft buttons, alongside the active Email: Simulated mode indicator.*
 
 ![CloseLine Analytics view in dark mode](docs/screenshots/analytics.png)
-*Analytics dashboard computed from database records, displaying total leads, queue counts, waiting > 24h count, median time from capture to first approved email, and breakdowns by tier, stage, and source.*
+*Analytics dashboard computed from database records, displaying 25 total leads, 25 unsent in queue, 15 waiting > 24h, 0 follow-ups due, 0 approved (simulated), no median approval time yet, and breakdowns by tier (Hot 9, Warm 13, Cold 3), stage (New 25), and source (referral 9, web 9, inbound 4, demo 3).*
 
 ## Features
 
@@ -75,7 +75,7 @@ Scoring in [app/scoring.py](app/scoring.py) is deterministic and rule-based, not
 
 ```mermaid
 flowchart TD
-    Browser["Browser UI (static/landing.html, frontend/dist at /app)"] -->|"Session cookie /api/*"| API["FastAPI App (app/main.py)"]
+    Browser["Browser UI (frontend/dist: / landing, /app dashboard)"] -->|"Session cookie /api/*"| API["FastAPI App (app/main.py)"]
     Webhook["External Client (X-API-Key)"] -->|"POST /api/leads/ingest"| API
     API --> Auth["Security & Rate Limiter (app/security.py)"]
     API --> Scoring["Rule-Based Scoring (app/scoring.py)"]
@@ -99,7 +99,7 @@ flowchart TD
 | Database & ORM | SQLAlchemy 2, SQLite (default), PostgreSQL (`psycopg[binary]`) |
 | LLM Integration | Google Gemini REST API via `httpx` |
 | Email Delivery | Generic `EmailProvider` ABC + Brevo HTTP API via `httpx` (`EMAIL_MODE=simulated|test|live`) |
-| Frontend | Vite + React 18 + Tailwind CSS (`frontend/`, built to `frontend/dist` and served at `/app`); landing page at `/` (`static/landing.html`) |
+| Frontend | Vite + React 18 + Tailwind CSS (`frontend/`, multi-page build to `frontend/dist/landing.html` at `/` and `frontend/dist/index.html` at `/app`) with self-hosted Space Grotesk & Inter fonts and lazy-loaded React Bits components (`SideRays`, `FoldText`, `GlassSurface`, plus `Magnet`, `MagicBento`, `ScrollExpand`) |
 | Testing & Deployment | `pytest`, `TestClient`, `Dockerfile`, `render.yaml` |
 
 ## Quick Start
@@ -143,7 +143,7 @@ cd frontend
 npm run dev     # Vite dev server on http://localhost:5173 (proxies /api, /unsubscribe, /health to :8000)
 ```
 
-If `frontend/dist/index.html` is not present locally, `GET /app` falls back to `static/index.html`.
+If `frontend/dist/landing.html` or `frontend/dist/index.html` is not present locally, `GET /` falls back to `static/landing.html` and `GET /app` falls back to `static/index.html`.
 
 ### Environment Variables (`.env.example`)
 
@@ -192,8 +192,8 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/health` | Public | Runs `SELECT 1` and returns database dialect status |
-| `GET` | `/` | Public | Serves [static/landing.html](static/landing.html) |
-| `GET` | `/app` | Public | Serves [static/index.html](static/index.html) |
+| `GET` | `/` | Public | Serves `frontend/dist/landing.html` (falls back to [static/landing.html](static/landing.html)) |
+| `GET` | `/app` | Public | Serves `frontend/dist/index.html` (falls back to [static/index.html](static/index.html)) |
 | `POST` | `/api/auth/signup` | Public (`SIGNUP_CODE`) | Creates user, seeds 25 demo leads, sets cookie, returns `api_key` once |
 | `POST` | `/api/auth/login` | Public | Verifies password and sets signed `HttpOnly` session cookie |
 | `POST` | `/api/auth/logout` | Public | Clears the session cookie |
@@ -230,7 +230,7 @@ Runs [tests/test_closeline.py](tests/test_closeline.py) against an isolated temp
 - **Assumed scoring weights (not trained)**: Fit and Intent point weights and tier thresholds (`75` and `45`) are hardcoded assumptions, not trained on historical close data. The **Outcomes** calibration report is strictly advisory, requires at least 50 closed non-synthetic leads before suggesting adjustments, warns that small samples are unreliable, excludes seeded demo/sample leads, and never changes weights automatically.
 - **AI drafts require human review**: Regex checks in `check_draft_safety` catch common pricing, percentage, and reply/open patterns, but are not exhaustive and cannot guarantee factual accuracy.
 - **No OAuth CRM sync**: CloseLine maps incoming HubSpot-style and Salesforce-style webhook payloads at `POST /api/leads/ingest` and exports per-user CSVs via `GET /api/leads/export`, but it does not implement OAuth sync. **Live CRM sync needs a registered app for each CRM** (for example, a HubSpot app and a Salesforce Connected App) with OAuth credentials and permissions.
-- **Single-process worker, limits, and landing-page CDN**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE` and stale `running` locks expire after `JOB_STALE_SECONDS`, while startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent) and `last_error` stores only exception class names or safe internal messages (never raw exception text). In-memory sliding-window rate limits also assume a single process. The `/app` dashboard is bundled with Vite (no runtime CDN scripts), while `static/landing.html` at `/` still loads Tailwind CSS from CDN.
+- **Single-process worker, limits, and frontend fallbacks**: The job worker runs as one daemon thread per app process polling every `JOB_POLL_SECONDS`; claiming uses a conditional `UPDATE` and stale `running` locks expire after `JOB_STALE_SECONDS`, while startup recovery assumes a single app process (it re-queues all `running` jobs at startup) with at-least-once execution (handlers are idempotent) and `last_error` stores only exception class names or safe internal messages (never raw exception text). In-memory sliding-window rate limits also assume a single process. Both `/` and `/app` are bundled with Vite using self-hosted Latin font subsets (no runtime CDN scripts in built mode); `static/landing.html` and `static/index.html` remain only as unbuilt fallbacks. WebGL2 `SideRays`, `FoldText`, `Magnet`, `ScrollExpand`, and refractive `GlassSurface` automatically fall back to static CSS/frosted glass on phones, low-power devices, or when `prefers-reduced-motion: reduce` is enabled.
 
 ## Roadmap
 

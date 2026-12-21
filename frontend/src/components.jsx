@@ -199,6 +199,48 @@ export function NavIcon({ id }) {
   }
 }
 
+export function DashboardSkeleton() {
+  return (
+    <div role="status" aria-label="Loading leads" className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-2">
+          <div className="skeleton-block h-9 w-48 rounded-xl" />
+          <div className="skeleton-block h-4 w-72 max-w-full rounded-lg" />
+        </div>
+        <div className="flex gap-2">
+          <div className="skeleton-block h-7 w-24 rounded-full" />
+          <div className="skeleton-block h-7 w-32 rounded-full" />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-2.5">
+        <div className="skeleton-block h-10 flex-1 min-w-[200px] rounded-xl" />
+        <div className="skeleton-block h-10 w-28 rounded-xl" />
+        <div className="skeleton-block h-10 w-32 rounded-xl" />
+      </div>
+
+      <div className="surface-card rounded-2xl divide-y overflow-hidden" style={{ borderColor: 'var(--border)' }}>
+        {[0, 1, 2, 3, 4, 5].map((idx) => (
+          <div
+            key={idx}
+            className="p-4 flex items-center justify-between gap-4"
+            style={{ borderColor: 'var(--border)' }}
+          >
+            <div className="space-y-2 flex-1 min-w-0">
+              <div className="skeleton-block h-4 w-40 rounded" />
+              <div className="skeleton-block h-3 w-28 rounded" />
+            </div>
+            <div className="hidden sm:block skeleton-block h-6 w-20 rounded-full" />
+            <div className="hidden md:block skeleton-block h-6 w-16 rounded-full" />
+            <div className="skeleton-block h-8 w-24 rounded-lg" />
+          </div>
+        ))}
+      </div>
+      <span className="sr-only">Loading leads...</span>
+    </div>
+  );
+}
+
 export function ThemeIcon({ theme }) {
   if (theme === 'dark') {
     return (

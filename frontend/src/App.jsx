@@ -13,6 +13,7 @@ import {
 } from './utils.js';
 import {
   BrandMark,
+  DashboardSkeleton,
   DraftSafetyBox,
   EmptyStatePanel,
   NavIcon,
@@ -48,6 +49,7 @@ export default function App() {
   const [tier, setTier] = useState('All');
   const [stageFilter, setStageFilter] = useState('All');
   const [sel, setSel] = useState(null);
+  const closePanelBtnRef = useRef(null);
   const [leadEmails, setLeadEmails] = useState([]);
   const [dueEdits, setDueEdits] = useState({});
   const [confirmReset, setConfirmReset] = useState(false);
@@ -154,6 +156,12 @@ export default function App() {
       setLeadEmails([]);
     }
   }, [sel ? sel.id : null, user ? user.id : null]);
+
+  useEffect(() => {
+    if (sel && sel.id) {
+      closePanelBtnRef.current?.focus();
+    }
+  }, [sel ? sel.id : null]);
 
   useEffect(() => {
     (async () => {
@@ -1937,6 +1945,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen relative flex flex-col">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
       <div className="fixed inset-x-0 top-0 h-[320px] pointer-events-none z-0 overflow-hidden" aria-hidden="true">
         <CloseLineRays theme={theme} variant="subtle" origin="top-right" />
       </div>
@@ -2041,7 +2052,7 @@ export default function App() {
         </nav>
       </header>
 
-      <main className="relative z-10 flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-6">
+      <main id="main-content" tabIndex={-1} className="relative z-10 flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-6 outline-none">
         {!emailConfig.ready && (
           <div role="alert" className="surface-card rounded-2xl px-4 py-3 text-xs space-y-1" style={{ borderColor: 'var(--overdue-text)' }}>
             <div className="font-semibold" style={{ color: 'var(--overdue-text)' }}>
@@ -2089,21 +2100,21 @@ export default function App() {
         )}
 
         {loading ? (
-          <div className="surface-card rounded-2xl p-10 text-center text-sm" style={{ color: 'var(--muted)' }}>
-            Loading leads...
-          </div>
-        ) : tab === 'queue' ? (
-          renderQueue()
-        ) : tab === 'due' ? (
-          renderFollowUpsDue()
-        ) : tab === 'all' ? (
-          renderAllLeads()
-        ) : tab === 'analytics' ? (
-          renderAnalytics()
-        ) : tab === 'outcomes' ? (
-          renderOutcomes()
+          <DashboardSkeleton />
         ) : (
-          renderTryItLive()
+          <div key={tab} className="panel-enter">
+            {tab === 'queue'
+              ? renderQueue()
+              : tab === 'due'
+                ? renderFollowUpsDue()
+                : tab === 'all'
+                  ? renderAllLeads()
+                  : tab === 'analytics'
+                    ? renderAnalytics()
+                    : tab === 'outcomes'
+                      ? renderOutcomes()
+                      : renderTryItLive()}
+          </div>
         )}
       </main>
 
@@ -2400,7 +2411,7 @@ export default function App() {
             role="dialog"
             aria-modal="true"
             aria-label="Lead draft review"
-            className="w-full sm:max-w-lg h-full flex flex-col overflow-hidden shadow-2xl border-l"
+            className="drawer-enter w-full sm:max-w-lg h-full flex flex-col overflow-hidden shadow-2xl border-l"
             style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
           >
             <div
@@ -2409,6 +2420,7 @@ export default function App() {
             >
               <TierBadge tier={sel.tier} score={sel.score} />
               <button
+                ref={closePanelBtnRef}
                 type="button"
                 className="btn-secondary rounded-full px-3 py-1 text-xs font-medium"
                 aria-label="Close lead panel"
